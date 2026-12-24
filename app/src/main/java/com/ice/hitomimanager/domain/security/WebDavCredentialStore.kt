@@ -1,5 +1,6 @@
 package com.ice.hitomimanager.domain.security
 
+import androidx.core.content.edit
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -26,7 +27,7 @@ class WebDavCredentialStore(context: Context) {
         val encrypted = cipher.doFinal(password.toByteArray(Charsets.UTF_8))
         val payload = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
             Base64.encodeToString(encrypted, Base64.NO_WRAP)
-        prefs.edit().putString(keyFor(sourceId), payload).apply()
+        prefs.edit { putString(keyFor(sourceId), payload) }
     }
 
     fun loadPassword(sourceId: String): String? {
@@ -50,7 +51,7 @@ class WebDavCredentialStore(context: Context) {
     fun hasPassword(sourceId: String): Boolean = prefs.contains(keyFor(sourceId))
 
     fun deletePassword(sourceId: String) {
-        prefs.edit().remove(keyFor(sourceId)).apply()
+        prefs.edit { remove(keyFor(sourceId)) }
     }
 
     private fun keyFor(sourceId: String) = "webdav_password_$sourceId"

@@ -18,7 +18,14 @@ data class ScannedFolder(
     val name: String
 )
 
-data class ScannedLibrary(
-    val books: List<ScannedBook>,
-    val folders: List<ScannedFolder>
+data class KnownBook(
+    val uriString: String,
+    val fileSize: Long,
+    val lastModified: Long,
+    val coverFilePath: String?,
+    val localPageCount: Int?,
+    val remoteEtag: String?
 )
+
+internal fun isComicArchive(name: String): Boolean =
+    name.endsWith(".zip", ignoreCase = true) || name.endsWith(".cbz", ignoreCase = true)

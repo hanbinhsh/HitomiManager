@@ -1,7 +1,9 @@
 package com.ice.hitomimanager.domain.reader
 
 import com.ice.hitomimanager.data.model.LibrarySource
-import com.ice.hitomimanager.data.remote.WebDavClient
+import com.ice.hitomimanager.data.remote.RemoteLibraryClient
+import com.ice.hitomimanager.data.remote.SmbReadHandle
+import com.ice.hitomimanager.data.model.LibrarySourceType
 import java.nio.ByteBuffer
 import java.nio.channels.ClosedChannelException
 import java.nio.channels.NonWritableChannelException
@@ -9,7 +11,7 @@ import java.nio.channels.SeekableByteChannel
 import kotlin.math.min
 
 class HttpRangeSeekableByteChannel(
-    private val client: WebDavClient,
+    private val client: RemoteLibraryClient,
     private val source: LibrarySource,
     private val password: String?,
     private val url: String,
@@ -20,6 +22,19 @@ class HttpRangeSeekableByteChannel(
 ) : SeekableByteChannel {
     private var currentPosition = 0L
     private var open = true
+    private var hotStart = -1L
+    private var hotBlock: ByteArray? = null
+    private var smbHandle: SmbReadHandle? = null
+
+    private fun readRemoteBlock(start: Long, end: Long): ByteArray {
+        if (source.type != LibrarySourceType.Smb) return client.readRange(source, password, url, start, end)
+        // Keep one authenticated handle for all cache misses in this archive session.
+        val handle = smbHandle ?: client.openSmb(source, password, url).also {
+            if (it.size != contentLength) { it.close(); error("SMB 文件大小已变化，请重新扫描") }
+            smbHandle = it
+        }
+        return handle.readRange(start, end)
+    }
 
     @Synchronized
     override fun read(destination: ByteBuffer): Int {
@@ -31,13 +46,16 @@ class HttpRangeSeekableByteChannel(
             val blockIndex = currentPosition / blockSize
             val blockStart = blockIndex * blockSize
             val blockEnd = min(contentLength - 1L, blockStart + blockSize - 1L)
-            val bytes = cache.readBlock(cacheKey, blockIndex) ?: client.readRange(
-                source = source,
-                password = password,
-                url = url,
-                start = blockStart,
-                endInclusive = blockEnd
-            ).also { cache.writeBlock(cacheKey, blockIndex, it) }
+            val length = (blockEnd - blockStart + 1).toInt()
+            val bytes = hotBlock?.takeIf { hotStart == blockStart }
+                ?: (cache.readBlock(cacheKey, blockStart, length)
+                    ?: readRemoteBlock(blockStart, blockEnd).also { block ->
+                        if (block.size != length) throw java.io.EOFException("远程文件分块读取不完整")
+                        cache.writeBlock(cacheKey, blockStart, block)
+                    }).also { block ->
+                        hotBlock = block
+                        hotStart = blockStart
+                    }
             val offset = (currentPosition - blockStart).toInt()
             if (offset >= bytes.size) break
             val count = min(destination.remaining(), bytes.size - offset)
@@ -70,8 +88,12 @@ class HttpRangeSeekableByteChannel(
 
     override fun isOpen(): Boolean = open
 
+    @Synchronized
     override fun close() {
         open = false
+        hotBlock = null
+        smbHandle?.close()
+        smbHandle = null
     }
 
     private fun ensureOpen() {

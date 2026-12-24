@@ -1,5 +1,6 @@
 package com.ice.hitomimanager
 
+import com.ice.hitomimanager.domain.scanner.ScanProgress
 import com.ice.hitomimanager.data.local.entity.MatchCandidateEntity
 import com.ice.hitomimanager.data.local.entity.MatchTaskEntity
 import com.ice.hitomimanager.data.local.entity.TagEntity
@@ -13,7 +14,6 @@ import com.ice.hitomimanager.data.model.LibrarySource
 import com.ice.hitomimanager.data.model.LibrarySourceScope
 import com.ice.hitomimanager.data.model.MatchTaskFilter
 import com.ice.hitomimanager.data.model.PageInfo
-import com.ice.hitomimanager.data.model.SettingsTab
 import com.ice.hitomimanager.data.model.RemoteArchiveReadMode
 import com.ice.hitomimanager.data.model.RemoteCachePolicy
 import com.ice.hitomimanager.data.model.RemoteReaderProgress
@@ -23,17 +23,15 @@ import com.ice.hitomimanager.data.model.TagSortMode
 import java.io.File
 
 data class LibraryUiState(
-    val folderUriString: String? = null,
     val librarySources: List<LibrarySource> = emptyList(),
     val sourceScopes: List<LibrarySourceScope> = emptyList(),
-    val selectedSourceScopeKey: String = "all",
+    val selectedSourceScopeKey: String = ALL_SOURCES_KEY,
     val currentDirectorySourceId: String? = null,
     val currentDirectoryPath: String = "",
     val directoryFolders: List<LibraryFolderNode> = emptyList(),
     val directoryBooks: List<BookItem> = emptyList(),
     val directoryContentVersion: Long = 0L,
     val directoryScrollToken: Long = 0L,
-    val books: List<BookItem> = emptyList(),
     val bookCount: Int = 0,
     val bookSortMode: BookSortMode = BookSortMode.NameAsc,
     val homeTab: HomeTab = HomeTab.Library,
@@ -46,14 +44,15 @@ data class LibraryUiState(
     val matchTasks: List<MatchTaskEntity> = emptyList(),
     val unqueuedUnmatchedBooks: List<BookItem> = emptyList(),
     val matchTaskFilterCounts: Map<MatchTaskFilter, Int> = emptyMap(),
-    val isBatchMatching: Boolean = false,
-    val isScanning: Boolean = false,
+    val batchProgress: BatchProgress? = null,
+    val scanProgress: ScanProgress? = null,
     val error: String? = null,
-    val tagFilterTab: TagFilterTab = TagFilterTab.Tag,
-    val scanDone: Int = 0,
-    val scanTotal: Int = 0,
-    val scanCurrentName: String? = null
-)
+    val tagFilterTab: TagFilterTab = TagFilterTab.Tag
+) {
+    val isScanning: Boolean get() = scanProgress != null
+    val isBatchMatching: Boolean get() = batchProgress != null
+    val hasLibraryFilters: Boolean get() = selectedTagKeys.isNotEmpty() || searchQuery.isNotBlank()
+}
 
 data class MatchTaskDetailUiState(
     val task: MatchTaskEntity? = null,
@@ -63,8 +62,13 @@ data class MatchTaskDetailUiState(
     val error: String? = null
 )
 
+enum class ThemeMode { System, Light, Dark }
+
 data class SettingsUiState(
-    val folderUriString: String? = null,
+    val themeMode: ThemeMode = ThemeMode.System,
+    val databaseBusy: Boolean = false,
+    val message: String? = null,
+    val error: String? = null,
     val librarySources: List<LibrarySource> = emptyList(),
     val showTagNamespacePrefix: Boolean = true,
     val distinguishGenderTags: Boolean = true,
@@ -75,7 +79,6 @@ data class SettingsUiState(
     val autoMatchUniqueSamePage: Boolean = true,
     val autoMatchSamePageFirst: Boolean = true,
     val autoOpenNextReviewTask: Boolean = true,
-    val settingsTab: SettingsTab = SettingsTab.Directory,
     val showRematchButtonInLibrary: Boolean = true,
     val openBookDirectlyInReader: Boolean = false,
     val showGridCoverPlayButton: Boolean = false,
@@ -83,19 +86,17 @@ data class SettingsUiState(
     val libraryGridColumns: Int = 3,
     val filteredMatchLanguagesText: String = "",
     val filteredMatchLanguages: Set<String> = emptySet(),
-    val matchSearchTimeoutSecondsText: String = "30",
     val matchSearchTimeoutSeconds: Int = 30,
-    val batchMatchThreadsText: String = "1",
     val batchMatchThreads: Int = 1,
     val remoteArchiveReadMode: RemoteArchiveReadMode = RemoteArchiveReadMode.RangeWithDownloadFallback,
     val remoteCachePolicy: RemoteCachePolicy = RemoteCachePolicy.Lru,
-    val remoteCacheLimitMbText: String = "2048",
     val remoteCacheLimitMb: Int = 2048,
-    val remoteRangeBlockSizeKbText: String = "512",
     val remoteRangeBlockSizeKb: Int = 512,
     val allowBatchRemoteFullDownload: Boolean = false,
     val remoteCacheUsageBytes: Long = 0L,
     val webDavMessage: String? = null,
+    val networkRequestFailed: Boolean = false,
+    val networkSourceSaveRevision: Long = 0,
     val isTestingWebDav: Boolean = false
 )
 

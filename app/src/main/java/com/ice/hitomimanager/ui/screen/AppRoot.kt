@@ -1,5 +1,7 @@
 package com.ice.hitomimanager.ui.screen
 
+import com.ice.hitomimanager.SettingsUiState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.core.tween
@@ -7,16 +9,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.paging.compose.collectAsLazyPagingItems
 import com.ice.hitomimanager.AppViewModel
 import com.ice.hitomimanager.data.model.HomeTab
-import com.ice.hitomimanager.data.local.entity.MatchTaskEntity
 import com.ice.hitomimanager.data.model.MatchTaskStatus
 
 private object Routes {
@@ -31,23 +30,27 @@ private object Routes {
 
 @Composable
 fun AppRoot(
-    viewModel: AppViewModel = viewModel()
+    viewModel: AppViewModel,
+    settingsState: SettingsUiState
 ) {
     val navController = rememberNavController()
+    var addSourceOnEntry by rememberSaveable { mutableStateOf(false) }
 
     val libraryState by viewModel.libraryState.collectAsStateWithLifecycle()
     val detailState by viewModel.bookDetailState.collectAsStateWithLifecycle()
     val readerState by viewModel.readerState.collectAsStateWithLifecycle()
     val matchState by viewModel.matchState.collectAsStateWithLifecycle()
     val hitomiWebViewState by viewModel.hitomiWebViewState.collectAsStateWithLifecycle()
-    val settingsState by viewModel.settingsState.collectAsStateWithLifecycle()
     val matchTaskDetailState by viewModel.matchTaskDetailState.collectAsStateWithLifecycle()
     val libraryBooks = viewModel.libraryBooks.collectAsLazyPagingItems()
-    var pendingDetailBookUri by remember {
+    var pendingDetailBookUri by rememberSaveable {
         mutableStateOf<String?>(null)
     }
-    var highlightedBookUri by remember {
+    var highlightedBookUri by rememberSaveable {
         mutableStateOf<String?>(null)
+    }
+    var readerOpenedFromLibrary by rememberSaveable {
+        mutableStateOf(false)
     }
 
     NavHost(
@@ -88,7 +91,13 @@ fun AppRoot(
                 onSourceScopeChange = viewModel::selectSourceScope,
                 onOpenDirectory = viewModel::openDirectory,
                 onDirectoryUp = viewModel::navigateDirectoryUp,
+                onCancelScan = viewModel::cancelScan,
+                onDismissError = viewModel::dismissLibraryError,
                 onRescan = viewModel::rescan,
+                onAddSource = {
+                    addSourceOnEntry = true
+                    navController.navigate(Routes.Settings)
+                },
                 onOpenSettings = {
                     navController.navigate(Routes.Settings)
                 },
@@ -103,13 +112,12 @@ fun AppRoot(
                 showGridCoverPlayButton = settingsState.showGridCoverPlayButton,
                 onRetryFailedExceptNoCandidates = viewModel::retryFailedMatchTasksExceptNoCandidates,
                 onStartBatchMatch = viewModel::startBatchMatchUnmatched,
-                onSkipMatchTask = viewModel::skipMatchTaskFromList,
-                onCancelSkippedMatchTask = viewModel::cancelSkippedMatchTask,
+                onToggleTaskSkip = viewModel::toggleTaskSkip,
                 onSkipUnqueuedBook = viewModel::skipUnqueuedBook,
                 onRetryMatchTask = viewModel::retryFailedMatchTask,
                 libraryLayoutMode = settingsState.libraryLayoutMode,
                 libraryGridColumns = settingsState.libraryGridColumns,
-                onToggleLibraryLayoutMode = viewModel::toggleLibraryLayoutMode,
+                onLayoutModeChange = viewModel::setLibraryLayoutMode,
                 onBookSortModeChange = viewModel::setBookSortMode,
                 onTagFilterTabChange = viewModel::setTagFilterTab,
                 highlightedBookUri = highlightedBookUri,
@@ -128,15 +136,18 @@ fun AppRoot(
                 onOpenBook = { book ->
                     pendingDetailBookUri = book.uriString
                     if (settingsState.openBookDirectlyInReader) {
+                        readerOpenedFromLibrary = true
                         viewModel.openBook(book)
                         navController.navigate(Routes.Reader)
                     } else {
+                        readerOpenedFromLibrary = false
                         viewModel.openBookDetail(book)
                         navController.navigate(Routes.Detail)
                     }
                 },
                 onReadBook = { book ->
                     pendingDetailBookUri = book.uriString
+                    readerOpenedFromLibrary = true
                     viewModel.openBook(book)
                     navController.navigate(Routes.Reader)
                 },
@@ -150,6 +161,7 @@ fun AppRoot(
 
         composable(Routes.Detail) {
             fun backToLibraryWithHighlight() {
+                viewModel.stopBookDetail()
                 highlightedBookUri = detailState.book?.uriString ?: pendingDetailBookUri
                 pendingDetailBookUri = null
                 navController.popBackStack()
@@ -167,6 +179,7 @@ fun AppRoot(
                     backToLibraryWithHighlight()
                 },
                 onRead = { book ->
+                    readerOpenedFromLibrary = false
                     viewModel.openBook(book)
                     navController.navigate(Routes.Reader)
                 },
@@ -175,6 +188,7 @@ fun AppRoot(
                     navController.navigate(Routes.Match)
                 },
                 onTagClick = { tag ->
+                    viewModel.stopBookDetail()
                     pendingDetailBookUri = null
                     viewModel.applyTagFilter(tag)
                     navController.popBackStack(
@@ -189,6 +203,11 @@ fun AppRoot(
             ReaderScreen(
                 state = readerState,
                 onBack = {
+                    if (readerOpenedFromLibrary) {
+                        highlightedBookUri = readerState.book?.uriString ?: pendingDetailBookUri
+                        pendingDetailBookUri = null
+                    }
+                    readerOpenedFromLibrary = false
                     viewModel.closeReader()
                     navController.popBackStack()
                 },
@@ -197,8 +216,9 @@ fun AppRoot(
                 onBackToDetail = {
                     val book = readerState.book
                     viewModel.closeReader()
-                    if (settingsState.openBookDirectlyInReader && book != null) {
+                    if (readerOpenedFromLibrary && book != null) {
                         pendingDetailBookUri = book.uriString
+                        readerOpenedFromLibrary = false
                         viewModel.openBookDetail(book)
                         navController.navigate(Routes.Detail) {
                             popUpTo(Routes.Reader) {
@@ -206,6 +226,11 @@ fun AppRoot(
                             }
                         }
                     } else {
+                        if (readerOpenedFromLibrary) {
+                            highlightedBookUri = book?.uriString ?: pendingDetailBookUri
+                            pendingDetailBookUri = null
+                        }
+                        readerOpenedFromLibrary = false
                         navController.popBackStack()
                     }
                 },
@@ -216,11 +241,14 @@ fun AppRoot(
         }
 
         composable(Routes.Match) {
+            fun leaveMatch() {
+                viewModel.leaveMatch()
+                navController.popBackStack()
+            }
+            BackHandler(onBack = ::leaveMatch)
             MatchScreen(
                 state = matchState,
-                onBack = {
-                    navController.popBackStack()
-                },
+                onBack = ::leaveMatch,
                 onQueryChange = viewModel::updateMatchQuery,
                 onSearch = viewModel::searchMatch,
                 onIdMatch = viewModel::matchById,
@@ -231,6 +259,7 @@ fun AppRoot(
                 },
                 onToggleSearchDiagnosticRaw = viewModel::toggleSearchDiagnosticRaw,
                 onRead = {
+                    readerOpenedFromLibrary = false
                     val book = matchState.book
                     if (book != null) {
                         viewModel.openBook(book)
@@ -257,11 +286,22 @@ fun AppRoot(
         composable(Routes.Settings) {
             SettingsScreen(
                 state = settingsState,
+                scanProgress = libraryState.scanProgress,
+                libraryError = libraryState.error,
+                scopeLabel = libraryState.sourceScopes.firstOrNull {
+                    it.key == libraryState.selectedSourceScopeKey
+                }?.label ?: "全部",
+                onMessageShown = viewModel::clearSettingsMessage,
+                onThemeChange = viewModel::setThemeMode,
+                addSourceOnEntry = addSourceOnEntry,
+                onAddSourceShown = { addSourceOnEntry = false },
                 isBatchMatching = libraryState.isBatchMatching,
+                onCancelScan = viewModel::cancelScan,
+                onDismissError = viewModel::dismissLibraryError,
+                onRescan = viewModel::rescan,
                 onBack = {
                     navController.popBackStack()
                 },
-                onSettingsTabChange = viewModel::setSettingsTab,
                 onFolderPicked = viewModel::onFolderPicked,
                 onRenameSource = viewModel::renameSource,
                 onDeleteSource = viewModel::removeSourceConfiguration,
@@ -277,7 +317,11 @@ fun AppRoot(
                 onAutoMatchSingleResultChange = viewModel::setAutoMatchSingleResult,
                 onAutoMatchSamePageFirstChange = viewModel::setAutoMatchSamePageFirst,
                 onAutoOpenNextReviewTaskChange = viewModel::setAutoOpenNextReviewTask,
-                onStartBatchMatch = viewModel::startBatchMatchUnmatched,
+                onStartBatchMatch = {
+                    viewModel.setHomeTab(HomeTab.Tasks)
+                    viewModel.startBatchMatchUnmatched()
+                    navController.popBackStack()
+                },
                 onClearDatabase = viewModel::clearDatabase,
                 onExportDatabasePicked = viewModel::exportDatabase,
                 onImportDatabasePicked = viewModel::importDatabase,
@@ -304,11 +348,14 @@ fun AppRoot(
         }
 
         composable(Routes.MatchTaskDetail) {
+            fun leaveTask() {
+                viewModel.closeMatchTaskDetail()
+                navController.popBackStack()
+            }
+            BackHandler(onBack = ::leaveTask)
             MatchTaskDetailScreen(
                 state = matchTaskDetailState,
-                onBack = {
-                    navController.popBackStack()
-                },
+                onBack = ::leaveTask,
                 onBindCandidate = { candidate ->
                     viewModel.bindMatchTaskCandidate(candidate) { nextTask ->
                         if (nextTask != null) {
@@ -316,28 +363,16 @@ fun AppRoot(
                         }
                     }
                 },
-                onOpenMatchPage = {
-                    val task = matchTaskDetailState.task
-                    if (task != null) {
-                        viewModel.startMatchFromTask(task)
-                        navController.navigate(Routes.Match)
-                    }
+                onOpenMatchPage = { task ->
+                    viewModel.startMatchFromTask(task)
+                    navController.navigate(Routes.Match)
                 },
-                onReadTask = {
-                    val task = matchTaskDetailState.task
-                    if (task != null) {
-                        viewModel.openReaderFromMatchTask(task) {
-                            navController.navigate(Routes.Reader)
-                        }
-                    }
+                onPreviewTask = { task ->
+                    readerOpenedFromLibrary = false
+                    viewModel.openReaderFromMatchTask(task) { navController.navigate(Routes.Reader) }
                 },
-                onMarkSkipped = viewModel::markCurrentMatchTaskSkipped,
-                onSwipeToPrevious = {
-                    viewModel.openAdjacentMatchTask(forward = false)
-                },
-                onSwipeToNext = {
-                    viewModel.openAdjacentMatchTask(forward = true)
-                }
+                onToggleTaskSkip = viewModel::toggleTaskSkip,
+                onAdjacent = { viewModel.openAdjacentMatchTask(it) }
             )
         }
     }

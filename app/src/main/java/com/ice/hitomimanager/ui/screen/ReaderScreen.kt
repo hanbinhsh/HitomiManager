@@ -1,5 +1,6 @@
 package com.ice.hitomimanager.ui.screen
 
+import androidx.activity.compose.BackHandler
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -62,7 +63,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.github.panpf.zoomimage.CoilZoomAsyncImage
@@ -99,6 +99,16 @@ fun ReaderScreen(
     var landscapeLocked by rememberSaveable {
         mutableStateOf(false)
     }
+    fun navigateBack() {
+        if (readerMode == ReaderMode.Grid) {
+            readerMode = ReaderMode.Page
+        } else if (!backRequested) {
+            backRequested = true
+            onBack()
+        }
+    }
+
+    BackHandler(onBack = ::navigateBack)
     val readerScope = rememberCoroutineScope()
     val context = LocalContext.current
     val activity = remember(context) {
@@ -127,7 +137,7 @@ fun ReaderScreen(
     )
 
     val pagerState = rememberPagerState(
-        initialPage = 1,
+        initialPage = state.pageIndex + 1,
         pageCount = {
             if (imagePageCount > 0) imagePageCount + 1 else 0
         }
@@ -136,10 +146,9 @@ fun ReaderScreen(
     LaunchedEffect(state.book?.uriString, imagePageCount) {
         if (imagePageCount > 0) {
             backRequested = false
-            readerMode = ReaderMode.Page
-            controlsVisible = true
-            pagerState.scrollToPage(1)
-            onPageChanged(0)
+            val page = state.pageIndex.coerceIn(0, imagePageCount - 1)
+            pagerState.scrollToPage(page + 1)
+            onPageChanged(page)
         }
     }
 
@@ -191,7 +200,7 @@ fun ReaderScreen(
                                 modifier = Modifier.fillMaxWidth()
                             )
                             Text(
-                                "${formatReaderBytes(progress.bytesRead)} / ${formatReaderBytes(progress.totalBytes)}",
+                                "${formatBytes(progress.bytesRead)} / ${formatBytes(progress.totalBytes)}",
                                 color = Color.White.copy(alpha = 0.8f),
                                 style = MaterialTheme.typography.bodySmall
                             )
@@ -268,6 +277,15 @@ fun ReaderScreen(
                                         controlsVisible = !controlsVisible
                                     }
                                 )
+                            } else if (imagePage == state.pageIndex && state.error != null) {
+                                Column(
+                                    modifier = Modifier.padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Text(state.error, color = Color.White)
+                                    Button(onClick = { onPagePreviewRequested(imagePage) }) { Text("重试") }
+                                }
                             } else {
                                 CircularProgressIndicator()
                             }
@@ -287,7 +305,7 @@ fun ReaderScreen(
                 pageInfo = currentInfo,
                 fallbackName = state.pages.getOrNull(currentImagePage),
                 mode = readerMode,
-                onBack = onBack,
+                onBack = ::navigateBack,
                 onToggleMode = {
                     readerMode = if (readerMode == ReaderMode.Page) {
                         controlsVisible = true
@@ -315,15 +333,6 @@ fun ReaderScreen(
             )
         }
     }
-}
-
-private fun formatReaderBytes(bytes: Long): String {
-    if (bytes < 1024L) return "$bytes B"
-    val kib = bytes / 1024.0
-    if (kib < 1024.0) return String.format(Locale.US, "%.1f KiB", kib)
-    val mib = kib / 1024.0
-    if (mib < 1024.0) return String.format(Locale.US, "%.1f MiB", mib)
-    return String.format(Locale.US, "%.2f GiB", mib / 1024.0)
 }
 
 private enum class ReaderMode {
@@ -582,34 +591,23 @@ private fun ReaderSystemBars(
     }
 
     DisposableEffect(visible, activity, view) {
-        val window = activity?.window
-
-        if (window != null) {
-            WindowCompat.setDecorFitsSystemWindows(window, false)
-
-            val controller = WindowInsetsControllerCompat(
-                window,
-                view
-            )
-
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-
-            if (visible) {
-                controller.show(WindowInsetsCompat.Type.systemBars())
-            } else {
-                controller.hide(WindowInsetsCompat.Type.systemBars())
-            }
+        val controller = activity?.window?.let { WindowInsetsControllerCompat(it, view) }
+        val lightStatus = controller?.isAppearanceLightStatusBars
+        val lightNavigation = controller?.isAppearanceLightNavigationBars
+        val behavior = controller?.systemBarsBehavior
+        controller?.apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (visible) show(WindowInsetsCompat.Type.systemBars())
+            else hide(WindowInsetsCompat.Type.systemBars())
         }
-
         onDispose {
-            if (window != null) {
-                val controller = WindowInsetsControllerCompat(
-                    window,
-                    view
-                )
-                controller.show(WindowInsetsCompat.Type.systemBars())
-                WindowCompat.setDecorFitsSystemWindows(window, true)
+            controller?.apply {
+                show(WindowInsetsCompat.Type.systemBars())
+                if (lightStatus != null) isAppearanceLightStatusBars = lightStatus
+                if (lightNavigation != null) isAppearanceLightNavigationBars = lightNavigation
+                if (behavior != null) systemBarsBehavior = behavior
             }
         }
     }
@@ -640,19 +638,6 @@ private fun buildDetailText(
     }
 
     return "$modified  ·  $size  ·  $resolution"
-}
-
-private fun formatBytes(bytes: Long): String {
-    if (bytes <= 0L) return "未知大小"
-
-    val kb = bytes / 1024.0
-    val mb = kb / 1024.0
-
-    return if (mb >= 1.0) {
-        String.format(Locale.getDefault(), "%.2f MB", mb)
-    } else {
-        String.format(Locale.getDefault(), "%.1f KB", kb)
-    }
 }
 
 private tailrec fun Context.findActivity(): Activity? {

@@ -2,137 +2,59 @@ package com.ice.hitomimanager.domain.scanner
 
 import android.content.Context
 import android.net.Uri
-import androidx.documentfile.provider.DocumentFile
-import com.ice.hitomimanager.domain.util.NaturalOrder
-import com.ice.hitomimanager.data.model.BookItem
 import com.ice.hitomimanager.domain.reader.ComicArchiveReader
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.File
 
-class DocumentTreeScanner(
-    private val context: Context
-) {
-    private val archiveExtensions = setOf("zip", "cbz")
-    private val coverCache = CoverCache(context)
-
+class DocumentTreeScanner(private val context: Context) {
     suspend fun scan(
         treeUri: Uri,
+        known: Map<String, KnownBook>,
         onProgress: (ScanProgress) -> Unit = {},
         onDiscovered: (Set<String>) -> Unit = {},
         onBook: suspend (ScannedBook) -> Unit
     ): List<ScannedFolder> = withContext(Dispatchers.IO) {
-        val root = DocumentFile.fromTreeUri(context, treeUri)
-            ?: return@withContext emptyList()
-
-        val archiveFiles = mutableListOf<Pair<DocumentFile, String>>()
-        val folders = mutableListOf<ScannedFolder>()
-
-        fun walk(dir: DocumentFile, relativeDir: String) {
-            val children = dir.listFiles()
-
-            for (child in children) {
-                val name = child.name ?: continue
-                val childPath = joinPath(relativeDir, name)
-
-                if (child.isDirectory) {
-                    folders += ScannedFolder(
-                        path = childPath,
-                        parentPath = relativeDir.ifBlank { null },
-                        name = name
-                    )
-                    walk(child, childPath)
-                    continue
-                }
-
-                val ext = name.substringAfterLast('.', missingDelimiterValue = "")
-                    .lowercase()
-
-                if (ext in archiveExtensions) {
-                    archiveFiles += child to relativeDir
+        val tree = readSafTree(context, treeUri, ::isComicArchive) { path ->
+            onProgress(ScanProgress(0, 0, path))
+        }
+        val total = tree.files.size
+        onDiscovered(tree.files.mapTo(hashSetOf()) { it.uri.toString() })
+        onProgress(ScanProgress(0, total, null))
+        tree.files.forEachIndexed { index, file ->
+            ensureActive()
+            val uri = file.uri.toString()
+            onProgress(ScanProgress(index, total, file.name))
+            val old = known[uri]
+            val unchanged = old != null && old.fileSize == file.size && old.lastModified == file.lastModified
+            var cover = old?.coverFilePath?.takeIf { unchanged && File(it).length() > 0 }
+            var pageCount = old?.localPageCount?.takeIf { unchanged && it > 0 }
+            if (cover == null || pageCount == null) {
+                try {
+                    ComicArchiveReader.openLocal(context, file.uri, file.size, file.lastModified).use { session ->
+                        pageCount = session.listPages().size.takeIf { it > 0 }
+                        if (cover == null) cover = session.extractPersistentCover()?.absolutePath
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    onProgress(ScanProgress(index, total, "${file.name} · 索引失败：${error.message.orEmpty()}"))
                 }
             }
-        }
-
-        // 1. 先递归找出所有压缩包
-        walk(root, "")
-
-        // 2. 排序后再统计总数
-        val sortedArchiveFiles = archiveFiles.sortedWith { a, b ->
-            NaturalOrder.compare(a.first.name.orEmpty(), b.first.name.orEmpty())
-        }
-
-        val total = sortedArchiveFiles.size
-        onDiscovered(sortedArchiveFiles.mapTo(linkedSetOf()) { it.first.uri.toString() })
-
-        // 3. 通知 UI：已经知道总数了，但还没开始处理
-        onProgress(
-            ScanProgress(
-                done = 0,
-                total = total,
-                currentName = null
-            )
-        )
-
-        // 4. 逐个处理文件，并在生成封面前后更新进度
-        sortedArchiveFiles.forEachIndexed { index, (file, parentPath) ->
-            val name = file.name.orEmpty()
-
-            // 开始处理当前文件
-            onProgress(
-                ScanProgress(
-                    done = index,
-                    total = total,
-                    currentName = name
-                )
-            )
-
-            val cachedCoverPath = coverCache.getValidCover(file)
-
-            val coverPath = if (cachedCoverPath != null) {
-                cachedCoverPath
-            } else {
-                val generatedCover = runCatching {
-                    ComicArchiveReader.extractCoverToPersistentCache(
-                        context = context,
-                        archiveUri = file.uri
-                    )
-                }.getOrNull()
-
-                if (generatedCover != null) {
-                    coverCache.saveCover(
-                        file = file,
-                        coverPath = generatedCover.absolutePath
-                    )
-                }
-
-                generatedCover?.absolutePath
-            }
-
             onBook(ScannedBook(
-                displayName = name,
-                uriString = file.uri.toString(),
-                fileSize = file.length(),
-                lastModified = file.lastModified(),
-                coverFilePath = coverPath,
-                relativePath = joinPath(parentPath, name),
-                parentPath = parentPath.ifBlank { null }
+                displayName = file.name,
+                uriString = uri,
+                fileSize = file.size,
+                lastModified = file.lastModified,
+                coverFilePath = cover,
+                localPageCount = pageCount,
+                relativePath = file.path,
+                parentPath = file.parent.ifEmpty { null }
             ))
-
-            // 当前文件处理完成
-            onProgress(
-                ScanProgress(
-                    done = index + 1,
-                    total = total,
-                    currentName = name
-                )
-            )
+            onProgress(ScanProgress(index + 1, total, file.name))
         }
-
-        folders.distinctBy { it.path }
+        tree.folders
     }
-
-    private fun joinPath(parent: String, name: String): String {
-        return if (parent.isBlank()) name else "$parent/$name"
-    }
-
 }

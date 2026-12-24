@@ -1,7 +1,12 @@
 package com.ice.hitomimanager.data.repository
 
+import com.ice.hitomimanager.data.local.dao.SKIPPED_UNQUEUED
+import androidx.core.net.toUri
+import com.ice.hitomimanager.domain.util.NaturalOrder
+import com.ice.hitomimanager.data.local.DatabaseTransfer
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import android.content.Context
-import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import androidx.paging.Pager
@@ -23,7 +28,6 @@ import com.ice.hitomimanager.data.model.LibrarySource
 import com.ice.hitomimanager.data.model.LibrarySourceType
 import com.ice.hitomimanager.data.model.RemoteArchiveSettings
 import com.ice.hitomimanager.data.model.RemoteReaderProgress
-import com.ice.hitomimanager.data.model.RemoteIndexMode
 import com.ice.hitomimanager.data.model.WebDavSourceForm
 import com.ice.hitomimanager.data.model.TagCountItem
 import com.ice.hitomimanager.data.model.toBookItem
@@ -31,12 +35,11 @@ import com.ice.hitomimanager.data.local.entity.toEntity
 import com.ice.hitomimanager.data.local.entity.toLibrarySource
 import com.ice.hitomimanager.domain.scanner.DocumentTreeScanner
 import com.ice.hitomimanager.domain.scanner.WebDavArchiveScanner
-import com.ice.hitomimanager.domain.scanner.CoverCache
 import com.ice.hitomimanager.domain.reader.ComicArchiveReader
 import com.ice.hitomimanager.domain.reader.ComicArchiveSession
 import com.ice.hitomimanager.domain.reader.ComicArchiveSessionFactory
 import com.ice.hitomimanager.domain.reader.RemoteArchiveCache
-import com.ice.hitomimanager.data.remote.WebDavClient
+import com.ice.hitomimanager.data.remote.RemoteLibraryClient
 import com.ice.hitomimanager.domain.security.WebDavCredentialStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -52,8 +55,6 @@ import com.ice.hitomimanager.domain.scanner.ScanProgress
 import kotlinx.coroutines.flow.combine
 import java.io.File
 import java.io.FileNotFoundException
-import java.net.URI
-import java.util.UUID
 
 class LibraryRepository(
     private val context: Context
@@ -62,8 +63,7 @@ class LibraryRepository(
     private var bookDao = db.bookDao()
     private var tagDao = db.tagDao()
     private val scanner = DocumentTreeScanner(context)
-    private val coverCache = CoverCache(context)
-    private val webDavClient = WebDavClient()
+    private val webDavClient = RemoteLibraryClient()
     private val credentialStore = WebDavCredentialStore(context)
     private val remoteArchiveCache = RemoteArchiveCache(context)
     private val archiveSessionFactory = ComicArchiveSessionFactory(
@@ -71,12 +71,6 @@ class LibraryRepository(
         webDavClient,
         remoteArchiveCache
     )
-    private val webDavScanner = WebDavArchiveScanner(
-        context,
-        webDavClient,
-        archiveSessionFactory
-    )
-
     private var matchTaskDao = db.matchTaskDao()
 
     private fun reconnectDatabase() {
@@ -105,12 +99,16 @@ class LibraryRepository(
     }
 
     suspend fun validateCachedBookAvailability(): Int = withContext(Dispatchers.IO) {
-        val unavailableUris = bookDao.getLocalBookUris().filterNot { uriString ->
-            runCatching {
-                context.contentResolver.openInputStream(Uri.parse(uriString))
-                    ?.use { input -> input.read() >= 0 }
-                    ?: false
-            }.getOrDefault(false)
+        val unavailableUris = bookDao.getLocalBookUris().filter { uriString ->
+            ensureActive()
+            try {
+                context.contentResolver.openFileDescriptor(uriString.toUri(), "r")?.close()
+                false
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                isUnavailableArchiveError(error)
+            }
         }
 
         unavailableUris.chunked(500).forEach { batch ->
@@ -126,7 +124,7 @@ class LibraryRepository(
         bookDao.upsertSource(
             LibrarySource(
                 id = rootUriString,
-                name = localDisplayName(Uri.parse(rootUriString)),
+                name = localDisplayName(rootUriString.toUri()),
                 type = LibrarySourceType.LocalSaf,
                 rootUriString = rootUriString,
                 createdAt = now,
@@ -152,72 +150,30 @@ class LibraryRepository(
         return source
     }
 
+    private suspend fun networkSourceDraft(form: WebDavSourceForm): Pair<LibrarySource, String?> {
+        val previous = form.editingSourceId?.let { bookDao.getSource(it)?.toLibrarySource() }
+        val source = webDavClient.sourceFrom(form, previous)
+        val password = webDavClient.passwordFor(source, previous, form.password) {
+            credentialStore.loadPassword(source.id)
+        }
+        return source to password
+    }
+
     suspend fun saveWebDavSource(form: WebDavSourceForm): LibrarySource = withContext(Dispatchers.IO) {
-        val connectTimeout = form.connectTimeoutSecondsText.toIntOrNull()?.coerceIn(5, 300)
-            ?: error("连接超时必须是 5-300 秒")
-        val readTimeout = form.readTimeoutSecondsText.toIntOrNull()?.coerceIn(5, 600)
-            ?: error("读取超时必须是 5-600 秒")
-        val baseUrl = webDavClient.normalizeBaseUrl(form.baseUrl)
-        val rootPath = normalizeRemoteRootPath(form.rootPath)
-        val old = form.editingSourceId?.let { bookDao.getSource(it)?.toLibrarySource() }
-        val now = System.currentTimeMillis()
-        val source = LibrarySource(
-            id = old?.id ?: "webdav:${UUID.randomUUID()}",
-            name = form.name.trim().ifBlank { URI(baseUrl).host ?: "WebDAV" },
-            type = LibrarySourceType.WebDav,
-            rootUriString = "webdav|$baseUrl|$rootPath",
-            webDavBaseUrl = baseUrl,
-            webDavRootPath = rootPath,
-            webDavUsername = form.username.trim().takeIf { it.isNotBlank() },
-            webDavAllowInsecureTls = form.allowInsecureTls,
-            remoteIndexMode = form.indexMode,
-            connectTimeoutSeconds = connectTimeout,
-            readTimeoutSeconds = readTimeout,
-            createdAt = old?.createdAt ?: now,
-            updatedAt = now,
-            lastCompletedScanAt = old?.lastCompletedScanAt
-        )
-        webDavClient.validateSource(source)
-        bookDao.upsertSource(source.toEntity())
-        when {
-            form.password.isNotBlank() -> credentialStore.savePassword(source.id, form.password)
-            form.username.isBlank() -> credentialStore.deletePassword(source.id)
+        val (source, password) = networkSourceDraft(form)
+        db.withTransaction {
+            bookDao.upsertSource(source.toEntity())
+            bookDao.updateFolderSourceName(source.id, source.name)
+            if (password == null) credentialStore.deletePassword(source.id)
+            else if (form.password.isNotBlank()) credentialStore.savePassword(source.id, password)
         }
         source
     }
 
     suspend fun testWebDavSource(form: WebDavSourceForm): String = withContext(Dispatchers.IO) {
-        val editing = form.editingSourceId?.let { bookDao.getSource(it)?.toLibrarySource() }
-        val source = LibrarySource(
-            id = editing?.id ?: "webdav:test",
-            name = form.name.ifBlank { "WebDAV" },
-            type = LibrarySourceType.WebDav,
-            rootUriString = "webdav:test",
-            webDavBaseUrl = webDavClient.normalizeBaseUrl(form.baseUrl),
-            webDavRootPath = normalizeRemoteRootPath(form.rootPath),
-            webDavUsername = form.username.trim().takeIf { it.isNotBlank() },
-            webDavAllowInsecureTls = form.allowInsecureTls,
-            remoteIndexMode = form.indexMode,
-            connectTimeoutSeconds = form.connectTimeoutSecondsText.toIntOrNull()?.coerceIn(5, 300) ?: 15,
-            readTimeoutSeconds = form.readTimeoutSecondsText.toIntOrNull()?.coerceIn(5, 600) ?: 60
-        )
-        val password = form.password.takeIf { it.isNotBlank() }
-            ?: editing?.let { credentialStore.loadPassword(it.id) }
+        val (source, password) = networkSourceDraft(form)
         webDavClient.testConnection(source, password)
     }
-
-    fun webDavFormFor(source: LibrarySource): WebDavSourceForm = WebDavSourceForm(
-        editingSourceId = source.id,
-        name = source.name,
-        baseUrl = source.webDavBaseUrl.orEmpty(),
-        rootPath = source.webDavRootPath.orEmpty().ifBlank { "/" },
-        username = source.webDavUsername.orEmpty(),
-        password = "",
-        allowInsecureTls = source.webDavAllowInsecureTls,
-        indexMode = source.remoteIndexMode,
-        connectTimeoutSecondsText = source.connectTimeoutSeconds.toString(),
-        readTimeoutSecondsText = source.readTimeoutSeconds.toString()
-    )
 
     suspend fun renameSource(sourceId: String, name: String): LibrarySource {
         val old = bookDao.getSource(sourceId)?.toLibrarySource() ?: error("目录来源不存在")
@@ -227,14 +183,16 @@ class LibraryRepository(
             name = fixedName,
             updatedAt = System.currentTimeMillis()
         )
-        bookDao.upsertSource(source.toEntity())
-        bookDao.updateFolderSourceName(sourceId, fixedName)
+        db.withTransaction {
+            bookDao.upsertSource(source.toEntity())
+            bookDao.updateFolderSourceName(sourceId, fixedName)
+        }
         return source
     }
 
-    suspend fun removeSourceConfiguration(sourceId: String) {
-        credentialStore.deletePassword(sourceId)
+    suspend fun removeSourceConfiguration(sourceId: String) = withContext(Dispatchers.IO) {
         bookDao.deleteSource(sourceId)
+        credentialStore.deletePassword(sourceId)
     }
 
     suspend fun remoteCacheUsageBytes(): Long = withContext(Dispatchers.IO) {
@@ -245,23 +203,32 @@ class LibraryRepository(
         remoteArchiveCache.clear()
     }
 
-    suspend fun openRemoteArchiveSession(
+    suspend fun <T> withArchive(
         book: BookItem,
         settings: RemoteArchiveSettings,
         allowFullDownload: Boolean,
-        onProgress: (RemoteReaderProgress) -> Unit = {}
-    ): ComicArchiveSession {
-        val source = bookDao.getSource(book.sourceId)?.toLibrarySource()
-            ?: error("远程来源配置不存在，请重新添加 WebDAV 来源")
-        require(source.type == LibrarySourceType.WebDav) { "该作品不是 WebDAV 来源" }
-        return archiveSessionFactory.openRemote(
-            book = book,
-            source = source,
-            password = credentialStore.loadPassword(source.id),
-            settings = settings,
-            allowFullDownload = allowFullDownload,
-            onProgress = onProgress
-        )
+        onProgress: (RemoteReaderProgress) -> Unit = {},
+        block: suspend (ComicArchiveSession) -> T
+    ): T = withContext(Dispatchers.IO) {
+        val job = currentCoroutineContext()
+        val uri = book.uriString.toUri()
+        val session = if (uri.scheme == "content") {
+            ComicArchiveReader.openLocal(context, uri, book.fileSize, book.lastModified)
+        } else {
+            val source = bookDao.getSource(book.sourceId)?.toLibrarySource()
+                ?: error("远程来源配置不存在，请重新添加网络盘")
+            require(source.isRemote) { "该作品不是网络盘来源" }
+            archiveSessionFactory.openRemote(
+                book, source, credentialStore.loadPassword(source.id), settings, allowFullDownload
+            ) { progress ->
+                job.ensureActive()
+                onProgress(progress)
+            }
+        }
+        session.use {
+            job.ensureActive()
+            block(it)
+        }
     }
 
     suspend fun resolveLocalPageCount(
@@ -271,13 +238,8 @@ class LibraryRepository(
         onProgress: (RemoteReaderProgress) -> Unit = {}
     ): Int? = withContext(Dispatchers.IO) {
         book.localPageCount?.takeIf { it > 0 }?.let { return@withContext it }
-        val source = bookDao.getSource(book.sourceId)?.toLibrarySource()
-        val pageCount = if (source?.type == LibrarySourceType.WebDav) {
-            openRemoteArchiveSession(book, settings, allowFullDownload, onProgress).use { session ->
-                session.listPages().size
-            }
-        } else {
-            ComicArchiveReader.listPages(context, Uri.parse(book.uriString)).size
+        val pageCount = withArchive(book, settings, allowFullDownload, onProgress) {
+            it.listPages().size
         }.takeIf { it > 0 }
         if (pageCount != null) {
             bookDao.updateArchiveIndex(
@@ -325,23 +287,13 @@ class LibraryRepository(
         )
     }
 
-    fun observeRootBooksForSourceIds(sourceIds: List<String>): Flow<List<BookItem>> {
-        return bookDao.observeRootBooksForSourceIds(sourceIds, sourceIds.size)
-            .map { entities -> entities.map { it.toBookItem() } }
-    }
-
     fun observeChildFolders(sourceId: String, parentPath: String): Flow<List<LibraryFolderNode>> {
         return bookDao.observeChildFolders(sourceId, parentPath)
-            .map { list -> list.map { it.toNode() } }
+            .map { list -> list.sortedWith { a, b -> NaturalOrder.compare(a.name, b.name) }.map { it.toNode() } }
     }
 
-    fun observeFoldersForSourceIds(sourceIds: List<String>): Flow<List<LibraryFolderNode>> {
-        return bookDao.observeFoldersForSourceIds(sourceIds, sourceIds.size)
-            .map { list -> list.map { it.toNode() } }
-    }
-
-    fun observeBooksInFolder(sourceId: String, parentPath: String): Flow<List<BookItem>> {
-        return bookDao.observeBooksInFolder(sourceId, parentPath)
+    fun observeBooksInFolder(sourceId: String, parentPath: String, sort: BookSortMode): Flow<List<BookItem>> {
+        return bookDao.observeBooksInFolder(sourceId, parentPath, sort.name)
             .map { list -> list.map { it.toBookItem() } }
     }
 
@@ -369,15 +321,6 @@ class LibraryRepository(
         ) { statusCounts, unqueuedCount ->
             buildMatchTaskFilterCounts(statusCounts, unqueuedCount)
         }
-    }
-
-    suspend fun getMatchTaskFilterCountsForSourceIds(
-        sourceIds: List<String>
-    ): Map<MatchTaskFilter, Int> {
-        return buildMatchTaskFilterCounts(
-            statusCounts = matchTaskDao.getStatusCountsForSourceIds(sourceIds, sourceIds.size),
-            unqueuedCount = bookDao.countUnqueuedUnmatchedBooksForSourceIds(sourceIds, sourceIds.size)
-        )
     }
 
     private fun buildMatchTaskFilterCounts(
@@ -415,73 +358,25 @@ class LibraryRepository(
         withContext(Dispatchers.IO) {
             try {
                 val currentPath = book.coverFilePath
-                if (!currentPath.isNullOrBlank() && File(currentPath).exists()) {
+                if (!currentPath.isNullOrBlank() && File(currentPath).length() > 0) {
                     return@withContext
                 }
 
-                val source = bookDao.getSource(book.sourceId)?.toLibrarySource()
-                if (source?.type == LibrarySourceType.WebDav) {
-                    openRemoteArchiveSession(
-                        book = book,
-                        settings = remoteSettings,
-                        allowFullDownload = true
-                    ).use { session ->
-                        val pages = session.listPages()
-                        val coverFile = session.extractPersistentCover()
-                        bookDao.updateArchiveIndex(
-                            uriString = book.uriString,
-                            coverFilePath = coverFile?.absolutePath,
-                            localPageCount = pages.size.takeIf { it > 0 },
-                            remoteEtag = book.remoteEtag,
-                            updatedAt = System.currentTimeMillis()
-                        )
-                        if (coverFile != null) {
-                            matchTaskDao.updateCoverFilePathForBook(
-                                bookUriString = book.uriString,
-                                coverFilePath = coverFile.absolutePath,
-                                updatedAt = System.currentTimeMillis()
-                            )
-                        }
-                    }
-                    return@withContext
+                withArchive(book, remoteSettings, allowFullDownload = true) { session ->
+                    val pages = session.listPages()
+                    val cover = session.extractPersistentCover()
+                    val now = System.currentTimeMillis()
+                    bookDao.updateArchiveIndex(
+                        uriString = book.uriString,
+                        coverFilePath = cover?.absolutePath,
+                        localPageCount = pages.size.takeIf { it > 0 },
+                        remoteEtag = book.remoteEtag,
+                        updatedAt = now
+                    )
                 }
-
-                val documentFile = DocumentFile.fromSingleUri(
-                    context,
-                    Uri.parse(book.uriString)
-                ) ?: run {
-                    bookDao.markBookUnavailable(book.uriString)
-                    return@withContext
-                }
-                if (!documentFile.exists()) {
-                    bookDao.markBookUnavailable(book.uriString)
-                    return@withContext
-                }
-
-                val coverFile = ComicArchiveReader.extractCoverToPersistentCache(
-                    context = context,
-                    archiveUri = documentFile.uri
-                ) ?: return@withContext
-
-                coverCache.saveCover(
-                    file = documentFile,
-                    coverPath = coverFile.absolutePath
-                )
-
-                val now = System.currentTimeMillis()
-                bookDao.updateCoverFilePath(
-                    uriString = book.uriString,
-                    coverFilePath = coverFile.absolutePath,
-                    updatedAt = now
-                )
-                matchTaskDao.updateCoverFilePathForBook(
-                    bookUriString = book.uriString,
-                    coverFilePath = coverFile.absolutePath,
-                    updatedAt = now
-                )
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
-                if (isUnavailableArchiveError(error)) {
+                if (book.uriString.startsWith("content://") && isUnavailableArchiveError(error)) {
                     bookDao.markBookUnavailable(book.uriString)
                     return@withContext
                 }
@@ -507,136 +402,35 @@ class LibraryRepository(
         return false
     }
 
-    suspend fun clearDatabase() {
-        withContext(Dispatchers.IO) {
-            db.clearAllTables()
-        }
+    suspend fun clearDatabase() = withContext(Dispatchers.IO) {
+        val remoteIds = getSources().filter { it.isRemote }.map { it.id }
+        db.clearAllTables()
+        remoteIds.forEach { credentialStore.deletePassword(it) }
     }
 
-    suspend fun exportDatabaseTo(uri: Uri) {
-        withContext(Dispatchers.IO) {
-            db.openHelper.writableDatabase.query("PRAGMA wal_checkpoint(FULL)").use {
-                while (it.moveToNext()) {
-                    // Drain the cursor so SQLite completes the checkpoint.
-                }
-            }
-
-            val databaseFile = context.getDatabasePath("hitomi_manager.db")
-            require(databaseFile.exists()) {
-                "数据库文件不存在"
-            }
-
-            context.contentResolver.openOutputStream(uri)?.use { output ->
-                databaseFile.inputStream().use { input ->
-                    input.copyTo(output)
-                }
-            } ?: error("无法打开导出文件")
-        }
+    suspend fun exportDatabaseTo(uri: Uri) = withContext(Dispatchers.IO) {
+        DatabaseTransfer(context).exportTo(uri, db)
     }
 
-    suspend fun importDatabaseFrom(uri: Uri): DatabaseImportResult =
-        withContext(Dispatchers.IO) {
-            val databaseFile = context.getDatabasePath("hitomi_manager.db")
-            val tempFile = File(databaseFile.parentFile, "hitomi_manager_import_tmp.db")
-            val backupFile = File(databaseFile.parentFile, "hitomi_manager_import_backup.db")
-
-            tempFile.delete()
-
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                tempFile.outputStream().use { output ->
-                    input.copyTo(output)
-                }
-            } ?: error("无法打开导入文件")
-
-            val importedBytes = tempFile.length()
-            val databaseVersion = validateDatabaseFile(tempFile)
-
-            db.openHelper.writableDatabase.query("PRAGMA wal_checkpoint(FULL)").use {
-                while (it.moveToNext()) Unit
-            }
-
-            AppDatabase.closeInstance()
-
-            try {
-                databaseFile.parentFile?.mkdirs()
-                backupFile.delete()
-                if (databaseFile.exists()) {
-                    databaseFile.copyTo(backupFile, overwrite = true)
-                }
-                deleteDatabaseSidecarFiles(databaseFile)
-                tempFile.copyTo(databaseFile, overwrite = true)
-                deleteDatabaseSidecarFiles(databaseFile)
-                reconnectDatabase()
-                db.openHelper.writableDatabase
-                db.withTransaction {
-                    bookDao.markAllSourcesAwaitingRescan(
-                        scanBoundary = Long.MAX_VALUE,
-                        updatedAt = System.currentTimeMillis()
-                    )
-                }
-                backupFile.delete()
-                DatabaseImportResult(
-                    importedBytes = importedBytes,
-                    databaseVersion = databaseVersion
-                )
-            } catch (e: Exception) {
-                AppDatabase.closeInstance()
-                deleteDatabaseSidecarFiles(databaseFile)
-                if (backupFile.exists()) {
-                    backupFile.copyTo(databaseFile, overwrite = true)
-                    backupFile.delete()
-                } else {
-                    databaseFile.delete()
-                }
-                reconnectDatabase()
-                throw e
-            } finally {
-                tempFile.delete()
-            }
-        }
-
-    private fun validateDatabaseFile(file: File): Int {
-        require(file.exists() && file.length() > 0L) {
-            "导入文件为空"
-        }
-
-        val sqlite = SQLiteDatabase.openDatabase(
-            file.absolutePath,
-            null,
-            SQLiteDatabase.OPEN_READONLY
+    suspend fun importDatabaseFrom(uri: Uri): DatabaseImportResult = withContext(Dispatchers.IO) {
+        val oldSources = getSources().filter { it.isRemote }.associateBy { it.id }
+        val result = DatabaseTransfer(context).importFrom(
+            uri = uri,
+            current = db,
+            close = { AppDatabase.closeInstance() },
+            reopen = { reconnectDatabase(); db }
         )
-
-        return sqlite.use { database ->
-            database.rawQuery("PRAGMA integrity_check", emptyArray()).use { cursor ->
-                require(cursor.moveToFirst() && cursor.getString(0).equals("ok", ignoreCase = true)) {
-                    "导入文件不是有效的 SQLite 数据库"
-                }
-            }
-            database.rawQuery(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'book' LIMIT 1",
-                emptyArray()
-            ).use { cursor ->
-                require(cursor.moveToFirst()) { "所选文件不是 HitomiManager 数据库" }
-            }
-            database.rawQuery("PRAGMA user_version", emptyArray()).use { cursor ->
-                require(cursor.moveToFirst()) { "无法读取数据库版本" }
-                cursor.getInt(0)
+        val imported = getSources().associateBy { it.id }
+        oldSources.forEach { (id, old) ->
+            val source = imported[id]
+            if (source == null || !source.canReuseCredentialsFrom(old)) {
+                credentialStore.deletePassword(id)
             }
         }
+        result
     }
 
-    private fun deleteDatabaseSidecarFiles(databaseFile: File) {
-        listOf(
-            File("${databaseFile.absolutePath}-wal"),
-            File("${databaseFile.absolutePath}-shm")
-        ).forEach { file ->
-            if (file.exists()) {
-                file.delete()
-            }
-        }
-    }
-
-    suspend fun createMatchTask(
+    private suspend fun createMatchTask(
         book: BookItem,
         libraryRootUriString: String,
         query: String,
@@ -668,12 +462,20 @@ class LibraryRepository(
         matchTaskDao.updateTask(task)
     }
 
-    suspend fun deleteMatchTask(
-        taskId: Long
-    ) {
-        matchTaskDao.deleteCandidatesForTask(taskId)
-        matchTaskDao.deleteTask(taskId)
+    suspend fun startUnqueuedTask(book: BookItem, query: String): MatchTaskEntity? = db.withTransaction {
+        val taskId = bookDao.enqueueIfUnmatched(
+            book.uriString, book.sourceId, query, MatchTaskStatus.Running, null, System.currentTimeMillis()
+        )
+        if (taskId > 0) matchTaskDao.getTask(taskId) else null
     }
+
+    suspend fun skipUnqueued(book: BookItem, query: String) {
+        bookDao.enqueueIfUnmatched(
+            book.uriString, book.sourceId, query, MatchTaskStatus.Skipped, SKIPPED_UNQUEUED, System.currentTimeMillis()
+        )
+    }
+
+    suspend fun toggleTaskSkip(task: MatchTaskEntity) = matchTaskDao.toggleSkip(task)
 
     suspend fun getMatchTask(
         taskId: Long
@@ -685,7 +487,7 @@ class LibraryRepository(
         taskId: Long,
         candidates: List<HitomiBookMeta>,
         selectedGalleryId: String? = null
-    ) {
+    ) = db.withTransaction {
         matchTaskDao.deleteCandidatesForTask(taskId)
 
         val entities = candidates.map { meta ->
@@ -743,6 +545,9 @@ class LibraryRepository(
         }
     }
 
+    fun observeBook(uriString: String): Flow<BookItem?> =
+        bookDao.observeByUri(uriString).map { it?.toBookItem() }
+
     fun observeTagsForBook(uriString: String): Flow<List<TagEntity>> {
         return tagDao.observeTagsForBook(uriString)
     }
@@ -764,7 +569,7 @@ class LibraryRepository(
         val now = System.currentTimeMillis()
         val scannedUris = linkedSetOf<String>()
         val pendingBooks = mutableListOf<com.ice.hitomimanager.domain.scanner.ScannedBook>()
-        var hadPersistenceFailure = false
+        var scanFailure: String? = null
 
         suspend fun flushPendingBooks() {
             if (pendingBooks.isEmpty()) return
@@ -779,9 +584,9 @@ class LibraryRepository(
                     scanStartedAt = scanStartedAt,
                     updatedAt = now
                 )
-            } catch (error: kotlinx.coroutines.CancellationException) {
+            } catch (error: CancellationException) {
                 throw error
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
                 batch.forEach { book ->
                     try {
                         persistScannedBooks(
@@ -792,10 +597,10 @@ class LibraryRepository(
                             scanStartedAt = scanStartedAt,
                             updatedAt = now
                         )
-                    } catch (error: kotlinx.coroutines.CancellationException) {
+                    } catch (error: CancellationException) {
                         throw error
-                    } catch (_: Throwable) {
-                        hadPersistenceFailure = true
+                    } catch (error: Exception) {
+                        if (scanFailure == null) scanFailure = "无法保存 ${book.displayName}：${error.message.orEmpty()}"
                     }
                 }
             }
@@ -806,21 +611,25 @@ class LibraryRepository(
             pendingBooks += scannedBook
             if (pendingBooks.size >= SCAN_TX_CHUNK) flushPendingBooks()
         }
-        val folders = if (source.type == LibrarySourceType.WebDav) {
-            val known = bookDao.getBooksForSource(source.id)
-                .associate { it.uriString to it.toBookItem() }
-            webDavScanner.scan(
-                source = source,
-                password = credentialStore.loadPassword(source.id),
-                known = known,
-                archiveSettings = remoteSettings,
-                onProgress = onProgress,
-                onDirectoryFailure = { hadPersistenceFailure = true },
-                onBook = onScannedBook
-            )
+        val known = bookDao.getBooksForSource(source.id).associateBy { it.uriString }
+        val folders = if (source.isRemote) {
+            webDavClient.withScan(source) { client ->
+                val sessions = ComicArchiveSessionFactory(context, client, remoteArchiveCache)
+                WebDavArchiveScanner(client, sessions).scan(
+                    source = source,
+                    password = credentialStore.loadPassword(source.id),
+                    known = known,
+                    archiveSettings = remoteSettings,
+                    onProgress = onProgress,
+                    onDiscovered = { scannedUris.addAll(it) },
+                    onDirectoryFailure = { scanFailure = it },
+                    onBook = onScannedBook
+                )
+            }
         } else {
             scanner.scan(
-                treeUri = Uri.parse(rootUriString),
+                treeUri = rootUriString.toUri(),
+                known = known,
                 onProgress = onProgress,
                 onDiscovered = { discoveredUris ->
                     scannedUris.clear()
@@ -829,10 +638,12 @@ class LibraryRepository(
                 onBook = onScannedBook
             )
         }
+        coroutineContext.ensureActive()
         flushPendingBooks()
+        coroutineContext.ensureActive()
 
         db.withTransaction {
-            bookDao.deleteFoldersForSource(source.id)
+            if (scanFailure == null) bookDao.deleteFoldersForSource(source.id)
             val folderEntities = folders.map { folder ->
                 LibraryFolderEntity(
                     sourceId = source.id,
@@ -849,7 +660,7 @@ class LibraryRepository(
             bookDao.upsertSource(
                 source.copy(
                     updatedAt = now,
-                    lastCompletedScanAt = if (hadPersistenceFailure) {
+                    lastCompletedScanAt = if (scanFailure != null) {
                         source.lastCompletedScanAt
                     } else {
                         scanStartedAt
@@ -858,7 +669,8 @@ class LibraryRepository(
             )
         }
 
-        // 不要 deleteMissing。扫描默认只增量更新，缺失记录由用户主动清理。
+        scanFailure?.let { error("扫描未完成，已保留上次记录。$it") }
+        Unit
     }
 
     private suspend fun persistScannedBooks(
@@ -895,7 +707,8 @@ class LibraryRepository(
                 val movedOld = bookDao.findReusableMovedBooks(
                     displayName = scanned.displayName,
                     fileSize = scanned.fileSize,
-                    uriString = scanned.uriString
+                    uriString = scanned.uriString,
+                    scanningSourceId = source.id
                 ).filterNot { it.uriString in scannedUris }
                     .singleOrNull()
 
@@ -973,21 +786,42 @@ class LibraryRepository(
         return matchTaskDao.observeCandidatesForTask(taskId)
     }
 
-    suspend fun markSelectedCandidate(
-        taskId: Long,
-        galleryId: String
-    ) {
-        matchTaskDao.clearSelectedCandidate(taskId)
-        matchTaskDao.markSelectedCandidate(
-            taskId = taskId,
-            galleryId = galleryId
-        )
+    suspend fun bindManualMatch(
+        book: BookItem,
+        meta: HitomiBookMeta,
+        sourceTaskId: Long?,
+        query: String,
+        localPageCount: Int?,
+        candidates: List<HitomiBookMeta>
+    ) = db.withTransaction {
+        bindHitomiMeta(book.uriString, meta)
+        val task = sourceTaskId?.let { matchTaskDao.getTask(it) }
+            ?: matchTaskDao.getTasksByBookUri(book.uriString).firstOrNull()
+            ?: matchTaskDao.getTask(createMatchTask(book, book.sourceId, query, localPageCount))
+            ?: error("无法保存匹配任务")
+        require(task.bookUriString == book.uriString) { "任务对应的文件已变更" }
+        val options = candidates.ifEmpty { listOf(meta) }
+        replaceCandidatesForTask(task.id, options, meta.id)
+        matchTaskDao.updateTask(task.copy(
+            query = query,
+            localPageCount = localPageCount ?: task.localPageCount,
+            status = MatchTaskStatus.AutoMatched,
+            matchedGalleryId = meta.id,
+            candidateCount = options.size,
+            errorMessage = null,
+            updatedAt = System.currentTimeMillis()
+        ))
     }
 
-    suspend fun getMatchTasksByBookUri(
-        bookUriString: String
-    ): List<MatchTaskEntity> {
-        return matchTaskDao.getTasksByBookUri(bookUriString)
+    suspend fun confirmReview(task: MatchTaskEntity, meta: HitomiBookMeta) = db.withTransaction {
+        bindHitomiMeta(task.bookUriString, meta)
+        matchTaskDao.markSelectedCandidate(task.id, meta.id)
+        matchTaskDao.updateTask(task.copy(
+            status = MatchTaskStatus.AutoMatched,
+            matchedGalleryId = meta.id,
+            errorMessage = null,
+            updatedAt = System.currentTimeMillis()
+        ))
     }
 
     suspend fun markInterruptedMatchTasksAsFailed() {
@@ -1004,11 +838,11 @@ class LibraryRepository(
 
     suspend fun bindHitomiMeta(
         uriString: String,
-        meta: HitomiBookMeta
-    ) {
+        meta: HitomiBookMeta,
+        automatic: Boolean = false
+    ) = db.withTransaction {
         val now = System.currentTimeMillis()
-
-        bookDao.updateHitomiMeta(
+        val updated = bookDao.updateHitomiMeta(
             uriString = uriString,
             galleryId = meta.id,
             title = meta.title,
@@ -1016,9 +850,10 @@ class LibraryRepository(
             language = meta.language,
             type = meta.type,
             pageCount = meta.pageCount,
-            matchStatus = "manual_matched",
+            matchStatus = if (automatic) "auto_matched" else "manual_matched",
             updatedAt = now
         )
+        check(updated == 1) { "作品已移动或不存在，请刷新书库后重试" }
 
         val extraTags = buildList {
             meta.language?.takeIf { it.isNotBlank() }?.let { add("language" to it) }
@@ -1158,15 +993,17 @@ class LibraryRepository(
         )
     }
 
-    private fun localDisplayName(uri: Uri): String {
-        return DocumentFile.fromTreeUri(context, uri)?.name
-            ?: uri.lastPathSegment?.substringAfterLast(':')?.takeIf { it.isNotBlank() }
+    private suspend fun localDisplayName(uri: Uri): String = withContext(Dispatchers.IO) {
+        val name = try {
+            DocumentFile.fromTreeUri(context, uri)?.name
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+        name?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
             ?: "本地目录"
-    }
-
-    private fun normalizeRemoteRootPath(value: String): String {
-        val fixed = value.trim().replace('\\', '/').trim('/')
-        return if (fixed.isBlank()) "/" else "/$fixed"
     }
 
     private fun makeTagKey(

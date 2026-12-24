@@ -1,5 +1,16 @@
 package com.ice.hitomimanager
 
+import androidx.core.content.edit
+import kotlinx.coroutines.flow.catch
+import com.ice.hitomimanager.domain.scanner.ScanProgress
+import com.ice.hitomimanager.data.model.AWAITING_RESCAN
+import com.ice.hitomimanager.data.model.toNetworkForm
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import com.ice.hitomimanager.data.model.LibrarySource
+import kotlinx.coroutines.flow.flowOn
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -12,16 +23,12 @@ import com.ice.hitomimanager.data.local.entity.MatchCandidateEntity
 import com.ice.hitomimanager.data.local.entity.MatchTaskEntity
 import com.ice.hitomimanager.data.model.BookItem
 import com.ice.hitomimanager.data.model.BookSortMode
-import com.ice.hitomimanager.data.model.PageInfo
-import com.ice.hitomimanager.domain.reader.ComicArchiveReader
-import com.ice.hitomimanager.domain.reader.ComicArchiveSession
 import com.ice.hitomimanager.domain.scanner.LibraryScanCoordinator
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.io.File
 import com.ice.hitomimanager.data.repository.LibraryRepository
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -32,22 +39,16 @@ import com.ice.hitomimanager.data.repository.HitomiMetadataRepository
 import com.ice.hitomimanager.data.local.entity.TagEntity
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.ice.hitomimanager.data.model.HomeTab
 import com.ice.hitomimanager.data.model.HitomiSearchMetaResult
 import com.ice.hitomimanager.data.model.MatchTaskFilter
 import com.ice.hitomimanager.data.model.MatchTaskStatus
-import com.ice.hitomimanager.data.model.SettingsTab
 import com.ice.hitomimanager.data.model.TagCountItem
 import com.ice.hitomimanager.data.model.TagSortMode
 import com.ice.hitomimanager.data.model.LibraryLayoutMode
 import com.ice.hitomimanager.data.model.LibraryFolderNode
-import com.ice.hitomimanager.data.model.LibrarySource
-import com.ice.hitomimanager.data.model.LibrarySourceScope
-import com.ice.hitomimanager.data.model.LibrarySourceType
 import com.ice.hitomimanager.data.model.RemoteArchiveReadMode
 import com.ice.hitomimanager.data.model.RemoteArchiveSettings
 import com.ice.hitomimanager.data.model.RemoteCachePolicy
@@ -55,9 +56,6 @@ import com.ice.hitomimanager.data.model.WebDavSourceForm
 import com.ice.hitomimanager.data.model.TagFilterTab
 import java.util.Locale
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-
-private const val ALL_SOURCES_KEY = "all"
-private const val LOCAL_SOURCES_KEY = "local"
 
 class AppViewModel(
     application: Application
@@ -74,15 +72,15 @@ class AppViewModel(
 
     private var libraryObserveJob: Job? = null
     private var sourceObserveJob: Job? = null
-    private var directoryFolderObserveJob: Job? = null
-    private var directoryBookObserveJob: Job? = null
+    private var directoryObserveJob: Job? = null
     private var shouldScrollDirectoryToTop: Boolean = false
     private var tagObserveJob: Job? = null
 
     private var taskObserveJob: Job? = null
     private var taskCountObserveJob: Job? = null
-    private val coverRepairingBookUris = mutableSetOf<String>()
-    private val coverRepairAttemptedBookUris = mutableSetOf<String>()
+    private val coverRepairs = mutableMapOf<String, Job>()
+    private val coverSlots = Semaphore(2)
+    private var bookDetailJob: Job? = null
 
     val matchState: StateFlow<MatchUiState> = _matchState.asStateFlow()
 
@@ -103,7 +101,6 @@ class AppViewModel(
 
     private val _libraryState = MutableStateFlow(
         LibraryUiState(
-            folderUriString = prefs.getString(KEY_FOLDER_URI, null),
             selectedSourceScopeKey = initialSelectedSourceScopeKey,
             bookSortMode = readBookSortMode()
         )
@@ -129,10 +126,8 @@ class AppViewModel(
         }
     }.cachedIn(viewModelScope)
 
-    private val _readerState = MutableStateFlow(ReaderUiState())
-    val readerState: StateFlow<ReaderUiState> = _readerState.asStateFlow()
-    private var readerArchiveSession: ComicArchiveSession? = null
-    private var readerOpenJob: Job? = null
+    private val reader = ReaderCoordinator(viewModelScope, libraryRepository)
+    val readerState = reader.state
 
     private var matchTaskDetailJob: Job? = null
     private var matchTaskCandidateJob: Job? = null
@@ -143,7 +138,8 @@ class AppViewModel(
 
     private val _settingsState = MutableStateFlow(
         SettingsUiState(
-            folderUriString = prefs.getString(KEY_FOLDER_URI, null),
+            themeMode = ThemeMode.entries.firstOrNull { it.name == prefs.getString(KEY_THEME, null) }
+                ?: ThemeMode.System,
             showTagNamespacePrefix = prefs.getBoolean(KEY_SHOW_TAG_NAMESPACE_PREFIX, true),
             distinguishGenderTags = prefs.getBoolean(KEY_DISTINGUISH_GENDER_TAGS, true),
             removeUnderscoreInMatchTitle = prefs.getBoolean(KEY_REMOVE_UNDERSCORE_IN_MATCH_TITLE, true),
@@ -167,13 +163,6 @@ class AppViewModel(
                 MIN_MATCH_SEARCH_TIMEOUT_SECONDS,
                 MAX_MATCH_SEARCH_TIMEOUT_SECONDS
             ),
-            matchSearchTimeoutSecondsText = prefs.getInt(
-                KEY_MATCH_SEARCH_TIMEOUT_SECONDS,
-                DEFAULT_MATCH_SEARCH_TIMEOUT_SECONDS
-            ).coerceIn(
-                MIN_MATCH_SEARCH_TIMEOUT_SECONDS,
-                MAX_MATCH_SEARCH_TIMEOUT_SECONDS
-            ).toString(),
             batchMatchThreads = prefs.getInt(
                 KEY_BATCH_MATCH_THREADS,
                 DEFAULT_BATCH_MATCH_THREADS
@@ -181,13 +170,6 @@ class AppViewModel(
                 MIN_BATCH_MATCH_THREADS,
                 MAX_BATCH_MATCH_THREADS
             ),
-            batchMatchThreadsText = prefs.getInt(
-                KEY_BATCH_MATCH_THREADS,
-                DEFAULT_BATCH_MATCH_THREADS
-            ).coerceIn(
-                MIN_BATCH_MATCH_THREADS,
-                MAX_BATCH_MATCH_THREADS
-            ).toString(),
             libraryLayoutMode = runCatching {
                 LibraryLayoutMode.valueOf(
                     prefs.getString(KEY_LIBRARY_LAYOUT_MODE, LibraryLayoutMode.List.name)
@@ -195,13 +177,11 @@ class AppViewModel(
                 )
             }.getOrDefault(LibraryLayoutMode.List),
 
-            libraryGridColumns = prefs.getInt(KEY_LIBRARY_GRID_COLUMNS, 3),
+            libraryGridColumns = prefs.getInt(KEY_LIBRARY_GRID_COLUMNS, 3).coerceIn(2, 6),
             remoteArchiveReadMode = readRemoteArchiveReadMode(),
             remoteCachePolicy = readRemoteCachePolicy(),
             remoteCacheLimitMb = prefs.getInt(KEY_REMOTE_CACHE_LIMIT_MB, 2048).coerceIn(128, 32768),
-            remoteCacheLimitMbText = prefs.getInt(KEY_REMOTE_CACHE_LIMIT_MB, 2048).coerceIn(128, 32768).toString(),
             remoteRangeBlockSizeKb = prefs.getInt(KEY_REMOTE_RANGE_BLOCK_SIZE_KB, 512).coerceIn(64, 4096),
-            remoteRangeBlockSizeKbText = prefs.getInt(KEY_REMOTE_RANGE_BLOCK_SIZE_KB, 512).coerceIn(64, 4096).toString(),
             allowBatchRemoteFullDownload = prefs.getBoolean(KEY_ALLOW_BATCH_REMOTE_FULL_DOWNLOAD, false),
         )
     )
@@ -209,102 +189,66 @@ class AppViewModel(
     val settingsState: StateFlow<SettingsUiState> = _settingsState.asStateFlow()
 
     init {
-        recoverInterruptedMatchTasks()
+        _settingsState.update { it.copy(databaseBusy = true) }
         viewModelScope.launch {
-            runCatching {
-                libraryRepository.ensureLegacyLocalSource(prefs.getString(KEY_FOLDER_URI, null))
-            }.onFailure { error ->
-                reportStartupDataError(error)
-                return@launch
-            }
-            if (!prefs.getBoolean(KEY_LOCAL_ARCHIVE_AVAILABILITY_CHECK_V3, false)) {
-                runCatching {
-                    libraryRepository.validateCachedBookAvailability()
-                }.onSuccess {
-                    prefs.edit()
-                        .putBoolean(KEY_LOCAL_ARCHIVE_AVAILABILITY_CHECK_V3, true)
-                        .apply()
+            try {
+                prefs.getString(KEY_FOLDER_URI, null)?.let { uri ->
+                    libraryRepository.ensureLegacyLocalSource(uri)
+                    prefs.edit { remove(KEY_FOLDER_URI) }
                 }
+                if (!prefs.getBoolean(KEY_LOCAL_ARCHIVE_AVAILABILITY_CHECK_V3, false)) {
+                    libraryRepository.validateCachedBookAvailability()
+                    prefs.edit { putBoolean(KEY_LOCAL_ARCHIVE_AVAILABILITY_CHECK_V3, true) }
+                }
+                resumeDatabase()
+                refreshRemoteCacheUsage()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                reportStartupDataError(error)
+            } finally {
+                _settingsState.update { it.copy(databaseBusy = false) }
             }
-            observeSources()
-            refreshRemoteCacheUsage()
         }
     }
 
-    private fun recoverInterruptedMatchTasks() {
-        viewModelScope.launch {
-            runCatching {
-                libraryRepository.markInterruptedMatchTasksAsFailed()
-            }
+    private suspend fun resumeDatabase() {
+        // Finish recovery before new tasks can be queued on this database.
+        libraryRepository.markInterruptedMatchTasksAsFailed()
+        observeSources()
+    }
+
+    private fun reportStartupDataError(error: Throwable) {
+        val message = error.message?.takeIf { it.isNotBlank() } ?: error::class.java.simpleName
+        val readable = if (
+            message.contains("migration", ignoreCase = true) ||
+            message.contains("Room cannot verify", ignoreCase = true)
+        ) {
+            "数据库版本不匹配，请确认已安装最新版本：$message"
+        } else {
+            "数据库打开失败：$message"
         }
+        _libraryState.update { it.copy(scanProgress = null, error = readable) }
+        _settingsState.update { it.copy(error = readable) }
     }
 
     private fun observeSources() {
         sourceObserveJob?.cancel()
         sourceObserveJob = viewModelScope.launch {
-            try {
-                libraryRepository.observeSources().collectLatest { sources ->
-                    val scopes = buildSourceScopes(sources)
-                    val currentKey = _libraryState.value.selectedSourceScopeKey
-                    val fixedKey = when {
-                        scopes.any { it.key == currentKey } -> currentKey
-                        scopes.isNotEmpty() -> scopes.first().key
-                        else -> ALL_SOURCES_KEY
+            libraryRepository.observeSources()
+                .catch { error -> reportStartupDataError(error) }
+                .collectLatest { sources ->
+                    val previous = _libraryState.value
+                    _libraryState.update { it.withSources(sources) }
+                    val updated = _libraryState.value
+                    val selectedKey = updated.selectedSourceScopeKey
+                    if (previous.selectedSourceScopeKey != selectedKey) {
+                        prefs.edit { putString(KEY_SELECTED_SOURCE_SCOPE, selectedKey) }
+                        shouldScrollDirectoryToTop = true
                     }
-                    val selected = scopes.firstOrNull { it.key == fixedKey }
-                    val concreteSourceId = selected?.sourceIds?.singleOrNull()
-                    _libraryState.update {
-                        it.copy(
-                            librarySources = sources,
-                            sourceScopes = scopes,
-                            selectedSourceScopeKey = fixedKey,
-                            folderUriString = selected?.sourceIds?.singleOrNull() ?: selected?.key,
-                            currentDirectorySourceId = concreteSourceId,
-                            currentDirectoryPath = selected?.folderPath.orEmpty()
-                        )
-                    }
-                    _settingsState.update {
-                        it.copy(
-                            librarySources = sources,
-                            folderUriString = sources.firstOrNull()?.rootUriString
-                        )
-                    }
-                    refreshLibraryBooks()
-                    observeTagItems()
-                    observeMatchTasks()
-                    observeMatchTaskFilterCounts()
-                    observeDirectory()
+                    _settingsState.update { it.copy(librarySources = updated.librarySources) }
+                    refreshSourceObservers()
                 }
-            } catch (error: Throwable) {
-                if (error is CancellationException) throw error
-                reportStartupDataError(error)
-            }
-        }
-    }
-
-    private fun reportStartupDataError(error: Throwable) {
-        val message = error.message.orEmpty()
-        val readable = when {
-            message.contains("migration", ignoreCase = true) ||
-                message.contains("Room cannot verify", ignoreCase = true) -> {
-                "数据库版本不匹配，当前安装包无法打开已有数据库。请确认已安装最新构建；原始错误：$message"
-            }
-
-            message.isNotBlank() -> "数据库打开失败：$message"
-
-            else -> "数据库打开失败：${error::class.java.simpleName}"
-        }
-
-        _libraryState.update {
-            it.copy(
-                isScanning = false,
-                error = readable
-            )
-        }
-        _settingsState.update {
-            it.copy(
-                librarySources = emptyList()
-            )
         }
     }
 
@@ -373,19 +317,6 @@ class AppViewModel(
                         it.copy(matchTaskFilterCounts = counts)
                     }
                 }
-        }
-    }
-
-    private suspend fun refreshMatchTaskFilterCountsOnce() {
-        if (_libraryState.value.librarySources.isEmpty()) return
-        val sourceIds = currentSourceIds()
-
-        val counts = runCatching {
-            libraryRepository.getMatchTaskFilterCountsForSourceIds(sourceIds)
-        }.getOrNull() ?: return
-
-        _libraryState.update {
-            it.copy(matchTaskFilterCounts = counts)
         }
     }
 
@@ -485,7 +416,7 @@ class AppViewModel(
             databaseGeneration = databaseGeneration
         )
         if (!enabled) {
-            _libraryState.update { it.copy(books = emptyList(), bookCount = 0) }
+            _libraryState.update { it.copy(bookCount = 0) }
             return
         }
 
@@ -509,109 +440,31 @@ class AppViewModel(
         }.getOrDefault(BookSortMode.NameAsc)
     }
 
-    private fun sortBooks(
-        books: List<BookItem>,
-        mode: BookSortMode
-    ): List<BookItem> {
-        fun displayName(book: BookItem): String {
-            return book.displayName.lowercase(Locale.getDefault())
-        }
-
-        return when (mode) {
-            BookSortMode.NameAsc -> {
-                books.sortedWith(
-                    compareBy<BookItem> { displayName(it) }
-                        .thenBy { it.uriString }
-                )
-            }
-
-            BookSortMode.NameDesc -> {
-                books.sortedWith(
-                    compareByDescending<BookItem> { displayName(it) }
-                        .thenBy { it.uriString }
-                )
-            }
-
-            BookSortMode.FileTimeDesc -> {
-                books.sortedWith(
-                    compareByDescending<BookItem> { it.lastModified }
-                        .thenBy { displayName(it) }
-                )
-            }
-
-            BookSortMode.FileTimeAsc -> {
-                books.sortedWith(
-                    compareBy<BookItem> { it.lastModified }
-                        .thenBy { displayName(it) }
-                )
-            }
-
-            BookSortMode.PageCountDesc -> {
-                books.sortedWith(
-                    compareBy<BookItem> { it.pageCount == null }
-                        .thenByDescending { it.pageCount ?: 0 }
-                        .thenBy { displayName(it) }
-                )
-            }
-
-            BookSortMode.PageCountAsc -> {
-                books.sortedWith(
-                    compareBy<BookItem> { it.pageCount == null }
-                        .thenBy { it.pageCount ?: Int.MAX_VALUE }
-                        .thenBy { displayName(it) }
-                )
-            }
-        }
-    }
-
     fun setBookSortMode(mode: BookSortMode) {
-        prefs.edit()
-            .putString(KEY_BOOK_SORT_MODE, mode.name)
-            .apply()
+        prefs.edit { putString(KEY_BOOK_SORT_MODE, mode.name) }
 
-        _libraryState.update { state ->
-            state.copy(
-                bookSortMode = mode,
-                directoryBooks = sortBooks(
-                    books = state.directoryBooks,
-                    mode = mode
-                )
-            )
-        }
+        _libraryState.update { it.copy(bookSortMode = mode) }
         refreshLibraryBooks()
-    }
-
-    private fun repairMissingCovers(
-        books: List<BookItem>
-    ) {
-        books
-            .filter { book ->
-                val path = book.coverFilePath
-                (path.isNullOrBlank() || !File(path).exists()) &&
-                        book.uriString !in coverRepairAttemptedBookUris
-            }
-            .take(12)
-            .forEach { book ->
-                if (!coverRepairingBookUris.add(book.uriString)) {
-                    return@forEach
-                }
-                coverRepairAttemptedBookUris.add(book.uriString)
-
-                viewModelScope.launch {
-                    try {
-                        libraryRepository.repairMissingCover(book, remoteArchiveSettings())
-                    } catch (error: Throwable) {
-                        if (error is CancellationException) throw error
-                        // 封面修复是后台增强，不应因单个损坏或暂不可访问的压缩包终止应用。
-                    } finally {
-                        coverRepairingBookUris.remove(book.uriString)
-                    }
-                }
-            }
+        observeDirectory()
     }
 
     fun ensureBookCover(book: BookItem) {
-        repairMissingCovers(listOf(book))
+        val uri = book.uriString
+        if (coverRepairs[uri]?.isActive == true) return
+        coverRepairs[uri] = viewModelScope.launch {
+            try {
+                // The repository checks the cache on IO before opening a local or remote archive.
+                coverSlots.withPermit {
+                    libraryRepository.repairMissingCover(book, remoteArchiveSettings())
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // A transient network failure may be retried when the item becomes visible again.
+            } finally {
+                coverRepairs.remove(uri)
+            }
+        }
     }
 
     fun setHomeTab(tab: HomeTab) {
@@ -624,27 +477,27 @@ class AppViewModel(
         }
     }
 
-    fun selectSourceScope(key: String) {
-        val state = _libraryState.value
-        val scope = state.sourceScopes.firstOrNull { it.key == key }
-            ?: state.sourceScopes.firstOrNull()
-            ?: return
-        prefs.edit()
-            .putString(KEY_SELECTED_SOURCE_SCOPE, scope.key)
-            .apply()
-        val concreteSourceId = scope.sourceIds.singleOrNull()
-        _libraryState.update {
-            it.copy(
-                selectedSourceScopeKey = scope.key,
-                folderUriString = concreteSourceId ?: scope.key,
-                currentDirectorySourceId = concreteSourceId,
-                currentDirectoryPath = scope.folderPath.orEmpty(),
-                selectedTagKeys = emptySet(),
-                searchQuery = "",
-                books = emptyList()
-            )
+    private fun activateSource(source: LibrarySource) {
+        // Room invalidation may arrive before or after the save callback.
+        _libraryState.update { state ->
+            val sources = if (state.librarySources.any { it.id == source.id }) state.librarySources
+                else state.librarySources + source
+            state.withSources(sources).copy(error = null)
         }
+        selectSourceScope(sourceScopeKey(source.id))
+        scanSources(listOf(source.id))
+    }
+
+    fun selectSourceScope(key: String) {
+        val current = _libraryState.value
+        if (key == current.selectedSourceScopeKey || current.sourceScopes.none { it.key == key }) return
+        prefs.edit { putString(KEY_SELECTED_SOURCE_SCOPE, key) }
+        _libraryState.update { it.withSources(it.librarySources, key) }
         shouldScrollDirectoryToTop = true
+        refreshSourceObservers()
+    }
+
+    private fun refreshSourceObservers() {
         refreshLibraryBooks()
         observeTagItems()
         observeMatchTasks()
@@ -685,126 +538,46 @@ class AppViewModel(
     }
 
     private fun observeDirectory() {
-        directoryFolderObserveJob?.cancel()
-        directoryBookObserveJob?.cancel()
-
+        directoryObserveJob?.cancel()
         val state = _libraryState.value
-        val concreteSourceId = state.currentDirectorySourceId
-            ?: state.sourceScopes.firstOrNull { it.key == state.selectedSourceScopeKey }
-                ?.sourceIds
-                ?.singleOrNull()
+        if (_settingsState.value.libraryLayoutMode != LibraryLayoutMode.Directory) return
+        val sourceId = state.currentDirectorySourceId
+        val path = state.currentDirectoryPath
+        val resetScroll = shouldScrollDirectoryToTop
+        shouldScrollDirectoryToTop = false
 
-        if (concreteSourceId == null) {
-            val sourceIds = currentSourceIds()
-            directoryFolderObserveJob = viewModelScope.launch {
-                combine(
-                    libraryRepository.observeFoldersForSourceIds(sourceIds),
-                    libraryRepository.observeRootBooksForSourceIds(sourceIds)
-                ) { folders, books -> folders to books }
-                    .collectLatest { (folders, books) ->
-                        val roots = folders.filter { it.parentPath.isNullOrBlank() }
-                        val requestScroll = shouldScrollDirectoryToTop
-                        if (requestScroll) {
-                            shouldScrollDirectoryToTop = false
-                        }
-                        _libraryState.update {
-                            it.copy(
-                                directoryFolders = roots,
-                                directoryBooks = sortBooks(books, it.bookSortMode),
-                                directoryContentVersion = it.directoryContentVersion + 1L,
-                                directoryScrollToken = if (requestScroll) {
-                                    it.directoryScrollToken + 1L
-                                } else {
-                                    it.directoryScrollToken
-                                },
-                                currentDirectorySourceId = null,
-                                currentDirectoryPath = ""
-                            )
-                        }
-                        repairMissingCovers(books)
-                    }
+        fun publish(folders: List<LibraryFolderNode>, items: List<BookItem>, reset: Boolean) {
+            _libraryState.update {
+                it.copy(
+                    directoryFolders = folders,
+                    directoryBooks = items,
+                    directoryContentVersion = it.directoryContentVersion + 1,
+                    directoryScrollToken = it.directoryScrollToken + if (reset) 1 else 0
+                )
             }
-            return
         }
 
-        val parentPath = state.currentDirectoryPath
-
-        directoryFolderObserveJob = viewModelScope.launch {
+        if (sourceId == null) {
+            publish(state.sourceFolders(), emptyList(), resetScroll)
+            return
+        }
+        directoryObserveJob = viewModelScope.launch {
+            var first = true
             combine(
-                libraryRepository.observeChildFolders(concreteSourceId, parentPath),
-                libraryRepository.observeBooksInFolder(concreteSourceId, parentPath)
-            ) { folders, books ->
-                folders to books
-            }.collectLatest { (folders, books) ->
-                    val requestScroll = shouldScrollDirectoryToTop
-                    if (requestScroll) {
-                        shouldScrollDirectoryToTop = false
-                    }
-                    _libraryState.update { state ->
-                        state.copy(
-                            directoryFolders = folders,
-                            directoryBooks = sortBooks(
-                                books = books,
-                                mode = state.bookSortMode
-                            ),
-                            directoryContentVersion = state.directoryContentVersion + 1L,
-                            directoryScrollToken = if (requestScroll) {
-                                state.directoryScrollToken + 1L
-                            } else {
-                                state.directoryScrollToken
-                            }
-                        )
-                    }
-                    repairMissingCovers(books)
+                libraryRepository.observeChildFolders(sourceId, path),
+                libraryRepository.observeBooksInFolder(sourceId, path, state.bookSortMode)
+            ) { folders, items ->
+                folders to items
+            }.flowOn(Dispatchers.Default).collect { (folders, items) ->
+                publish(folders, items, first && resetScroll)
+                first = false
             }
         }
     }
 
     private fun currentSourceIds(): List<String> {
         val state = _libraryState.value
-        val scope = state.sourceScopes.firstOrNull {
-            it.key == state.selectedSourceScopeKey
-        }
-        return when {
-            state.librarySources.isEmpty() -> emptyList()
-            scope == null -> emptyList()
-            scope.key == ALL_SOURCES_KEY -> emptyList()
-            else -> scope.sourceIds
-        }
-    }
-
-    private fun buildSourceScopes(
-        sources: List<LibrarySource>
-    ): List<LibrarySourceScope> {
-        if (sources.isEmpty()) return emptyList()
-        val scopes = mutableListOf<LibrarySourceScope>()
-        scopes += LibrarySourceScope(
-            key = ALL_SOURCES_KEY,
-            label = "全部",
-            sourceIds = emptyList()
-        )
-        val localSourceIds = sources.filter { it.type == LibrarySourceType.LocalSaf }.map { it.id }
-        if (localSourceIds.isNotEmpty()) {
-            scopes += LibrarySourceScope(
-                key = LOCAL_SOURCES_KEY,
-                label = "本地",
-                sourceIds = localSourceIds
-            )
-        }
-        sources.forEach { source ->
-            scopes += LibrarySourceScope(
-                key = sourceScopeKey(source.id),
-                label = source.name,
-                sourceIds = listOf(source.id),
-                folderSourceId = source.id,
-                folderPath = ""
-            )
-        }
-        return scopes
-    }
-
-    private fun sourceScopeKey(sourceId: String): String {
-        return "source:$sourceId"
+        return state.sourceScopes.firstOrNull { it.key == state.selectedSourceScopeKey }?.sourceIds.orEmpty()
     }
 
     fun toggleTagFilter(tag: TagCountItem) {
@@ -825,119 +598,53 @@ class AppViewModel(
         refreshLibraryBooks()
     }
 
-    fun startBatchMatchUnmatched() {
-        if (_libraryState.value.isBatchMatching) return
-
+    private fun <T> launchMatchBatch(
+        title: String,
+        emptyMessage: String,
+        load: suspend (List<String>) -> List<T>,
+        process: suspend (T) -> Unit
+    ) {
+        if (_libraryState.value.isBatchMatching || _settingsState.value.databaseBusy) return
+        val ids = currentSourceIds()
+        val threads = _settingsState.value.batchMatchThreads
+        _libraryState.update { it.copy(batchProgress = BatchProgress(title), error = null) }
         viewModelScope.launch {
-            _libraryState.update {
-                it.copy(
-                    isBatchMatching = true,
-                    error = null
-                )
-            }
-
-            val sourceIds = currentSourceIds()
-
-            if (_libraryState.value.librarySources.isEmpty()) {
-                _libraryState.update {
-                    it.copy(
-                        isBatchMatching = false,
-                        error = "请先选择书库目录"
-                    )
+            try {
+                val items = load(ids)
+                if (items.isEmpty()) {
+                    _libraryState.update { it.copy(error = emptyMessage) }
+                    return@launch
                 }
-                return@launch
-            }
-
-            val unmatchedBooks: List<BookItem> = try {
-                libraryRepository.getUnmatchedBooksForSourceIds(sourceIds)
-            } catch (e: Exception) {
-                _libraryState.update {
-                    it.copy(
-                        isBatchMatching = false,
-                        error = e.message ?: "读取未匹配作品失败"
-                    )
-                }
-                return@launch
-            }
-
-            if (unmatchedBooks.isEmpty()) {
-                _libraryState.update {
-                    it.copy(
-                        isBatchMatching = false,
-                        error = "没有未匹配作品"
-                    )
-                }
-
-                setHomeTab(HomeTab.Tasks)
-                setMatchTaskFilter(MatchTaskFilter.All)
-                return@launch
-            }
-
-            val batchThreads = batchMatchThreads()
-
-            for (chunk in unmatchedBooks.chunked(batchThreads)) {
-                chunk.map { book ->
-                    async {
-                        runCatching {
-                            processOneBatchMatchBook(
-                                book = book,
-                                libraryRootUriString = book.sourceId
-                            )
-                        }.onFailure {
-                            // 单个任务失败不终止整个批量匹配
-                        }
+                _libraryState.update { it.copy(batchProgress = BatchProgress(title, items.size)) }
+                processBatch(items, threads, onItemFinished = { failure ->
+                    _libraryState.update { state ->
+                        val progress = state.batchProgress ?: return@update state
+                        state.copy(batchProgress = progress.copy(
+                            completed = progress.completed + 1,
+                            exceptions = progress.exceptions + if (failure == null) 0 else 1
+                        ))
                     }
-                }.awaitAll()
+                }, process = process)
+                val errors = _libraryState.value.batchProgress?.exceptions ?: 0
+                if (errors > 0) {
+                    _libraryState.update { it.copy(error = "$title 有 $errors 项执行异常，其余项目已处理") }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _libraryState.update { it.copy(error = error.message ?: "$title 失败") }
+            } finally {
+                _libraryState.update { it.copy(batchProgress = null) }
             }
-
-            _libraryState.update {
-                it.copy(isBatchMatching = false)
-            }
-
-            refreshMatchTaskFilterCountsOnce()
-
-            setHomeTab(HomeTab.Tasks)
-            setMatchTaskFilter(MatchTaskFilter.All)
         }
     }
 
-    fun clearDatabase() {
-        viewModelScope.launch {
-            try {
-                libraryRepository.clearDatabase()
-
-                _libraryState.update {
-                    it.copy(
-                        books = emptyList(),
-                        librarySources = emptyList(),
-                        sourceScopes = emptyList(),
-                        directoryFolders = emptyList(),
-                        directoryBooks = emptyList(),
-                        tagItems = emptyList(),
-                        matchTasks = emptyList(),
-                        unqueuedUnmatchedBooks = emptyList(),
-                        matchTaskFilterCounts = emptyMap(),
-                        selectedTagKeys = emptySet(),
-                        searchQuery = "",
-                        error = "数据库已清空"
-                    )
-                }
-
-                _bookDetailState.value = BookDetailUiState()
-                _matchState.value = MatchUiState()
-                _matchTaskDetailState.value = MatchTaskDetailUiState()
-                _readerState.value = ReaderUiState()
-
-                refreshLibraryBooks()
-                observeTagItems()
-                observeMatchTasks()
-                observeMatchTaskFilterCounts()
-            } catch (e: Exception) {
-                _libraryState.update {
-                    it.copy(error = e.message ?: "清空数据库失败")
-                }
-            }
-        }
+    fun startBatchMatchUnmatched() = launchMatchBatch(
+        title = "批量匹配",
+        emptyMessage = "当前范围没有未匹配作品",
+        load = libraryRepository::getUnmatchedBooksForSourceIds
+    ) { book ->
+        processOneBatchMatchBook(book)
     }
 
     private fun buildMatchQueryFromName(
@@ -952,12 +659,9 @@ class AppViewModel(
         )
     }
 
-    private suspend fun processOneBatchMatchBook(
-        book: BookItem,
-        libraryRootUriString: String,
-    ) {
+    private suspend fun processOneBatchMatchBook(book: BookItem) {
         val query = buildMatchQueryFromName(book.displayName)
-
+        val task = libraryRepository.startUnqueuedTask(book, query) ?: return
         var pageCountError: String? = null
         val localPageCount = try {
             libraryRepository.resolveLocalPageCount(
@@ -971,24 +675,12 @@ class AppViewModel(
             null
         }
 
-        val taskId = libraryRepository.createMatchTask(
-            book = book,
-            libraryRootUriString = libraryRootUriString,
-            query = query,
-            localPageCount = localPageCount
-        )
-
-        val created = libraryRepository.getMatchTask(taskId) ?: return
-
-        val running = created.copy(
-            status = MatchTaskStatus.Running,
-            updatedAt = System.currentTimeMillis()
-        )
-        libraryRepository.updateMatchTask(running)
-
+        val current = libraryRepository.getMatchTask(task.id) ?: return
+        if (current.status != MatchTaskStatus.Running) return
+        val running = current.copy(localPageCount = localPageCount)
         if (localPageCount == null || localPageCount <= 0) {
             val remoteHint = if (
-                book.uriString.startsWith("http", ignoreCase = true) &&
+                (book.uriString.startsWith("http", ignoreCase = true) || book.uriString.startsWith("smb://", ignoreCase = true)) &&
                 !_settingsState.value.allowBatchRemoteFullDownload
             ) {
                 "；如服务器不支持 Range，请在阅读设置中允许批量任务完整下载"
@@ -1023,6 +715,25 @@ class AppViewModel(
         localPageCount: Int?,
         defaultSearchFailMessage: String
     ) {
+        try {
+            resolveMatchTask(task, query, localPageCount)
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            libraryRepository.updateMatchTask(
+                task.copy(
+                    status = MatchTaskStatus.Failed,
+                    errorMessage = compactDiagnostic(error.message ?: defaultSearchFailMessage),
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    private suspend fun resolveMatchTask(
+        task: MatchTaskEntity,
+        query: String,
+        localPageCount: Int?
+    ) {
         if (localPageCount == null || localPageCount <= 0) {
             libraryRepository.updateMatchTask(
                 task.copy(
@@ -1034,22 +745,7 @@ class AppViewModel(
             return
         }
 
-        val searchResult = runCatching {
-            hitomiRepository.searchTitle(
-                title = query,
-                timeoutMillis = matchSearchTimeoutMillis()
-            )
-        }.getOrElse { e ->
-            libraryRepository.updateMatchTask(
-                task.copy(
-                    status = MatchTaskStatus.Failed,
-                    errorMessage = compactDiagnostic(e.message ?: defaultSearchFailMessage),
-                    updatedAt = System.currentTimeMillis()
-                )
-            )
-            return
-        }
-
+        val searchResult = hitomiRepository.searchTitle(query, matchSearchTimeoutMillis())
         val rawCandidates = searchResult.books
         val candidates = prepareHitomiCandidates(
             candidates = rawCandidates,
@@ -1110,7 +806,8 @@ class AppViewModel(
             val saved = runCatching {
                 libraryRepository.bindHitomiMeta(
                     uriString = task.bookUriString,
-                    meta = autoSelected
+                    meta = autoSelected,
+                    automatic = true
                 )
             }.isSuccess
 
@@ -1311,13 +1008,6 @@ class AppViewModel(
             ) * 1000L
     }
 
-    private fun batchMatchThreads(): Int {
-        return _settingsState.value.batchMatchThreads.coerceIn(
-            MIN_BATCH_MATCH_THREADS,
-            MAX_BATCH_MATCH_THREADS
-        )
-    }
-
     private fun compactSearchFailure(result: HitomiSearchMetaResult): String {
         return compactDiagnostic(
             result.failureReason
@@ -1353,13 +1043,6 @@ class AppViewModel(
         }
 
         refreshLibraryBooks()
-    }
-
-    private fun preloadAround(index: Int) {
-        val offsets = listOf(0, 1, 2, 3, 4, -1, -2)
-        offsets.forEach { offset ->
-            ensurePageLoaded(index + offset)
-        }
     }
 
     fun applyTagFilter(tag: TagEntity) {
@@ -1437,9 +1120,16 @@ class AppViewModel(
         refreshLibraryBooks()
     }
 
-    fun openMatchTaskDetail(task: MatchTaskEntity) {
+    private var reviewJob: Job? = null
+
+    fun closeMatchTaskDetail() {
         matchTaskDetailJob?.cancel()
         matchTaskCandidateJob?.cancel()
+        reviewJob?.cancel()
+    }
+
+    fun openMatchTaskDetail(task: MatchTaskEntity) {
+        closeMatchTaskDetail()
 
         _matchTaskDetailState.value = MatchTaskDetailUiState(
             task = task,
@@ -1498,9 +1188,9 @@ class AppViewModel(
     ) {
         val task = _matchTaskDetailState.value.task ?: return
 
-        if (_matchTaskDetailState.value.isBinding) return
-
-        viewModelScope.launch {
+        if (_matchTaskDetailState.value.isBinding || candidate.taskId != task.id) return
+        if (task.status == MatchTaskStatus.Pending || task.status == MatchTaskStatus.Running) return
+        reviewJob = viewModelScope.launch {
             _matchTaskDetailState.update {
                 it.copy(
                     isBinding = true,
@@ -1508,237 +1198,73 @@ class AppViewModel(
                 )
             }
 
-            val fullMeta = runCatching {
-                hitomiRepository.fetchMetaById(candidate.galleryId)
-            }.getOrNull()
-
-            if (fullMeta == null) {
-                _matchTaskDetailState.update {
-                    it.copy(
-                        isBinding = false,
-                        error = "获取候选元数据失败"
-                    )
+            try {
+                val fullMeta = hitomiRepository.fetchMetaById(candidate.galleryId)
+                    ?: error("获取候选元数据失败")
+                ensureActive()
+                libraryRepository.confirmReview(task, fullMeta)
+                val next = if (_settingsState.value.autoOpenNextReviewTask && task.status == MatchTaskStatus.NeedReview) {
+                    libraryRepository.getNextNeedReviewTask(task.id, task.updatedAt, currentSourceIds())
+                } else null
+                if (_matchTaskDetailState.value.task?.id == task.id) {
+                    _matchTaskDetailState.update { it.copy(isBinding = false) }
+                    onAutoAdvance(next)
                 }
-                return@launch
-            }
-
-            val saved = runCatching {
-                libraryRepository.bindHitomiMeta(
-                    uriString = task.bookUriString,
-                    meta = fullMeta
-                )
-            }.isSuccess
-
-            if (!saved) {
-                _matchTaskDetailState.update {
-                    it.copy(
-                        isBinding = false,
-                        error = "保存匹配结果失败"
-                    )
-                }
-                return@launch
-            }
-
-            libraryRepository.markSelectedCandidate(
-                taskId = task.id,
-                galleryId = candidate.galleryId
-            )
-
-            libraryRepository.updateMatchTask(
-                task.copy(
-                    status = MatchTaskStatus.AutoMatched,
-                    matchedGalleryId = candidate.galleryId,
-                    candidateCount = _matchTaskDetailState.value.candidates.size,
-                    errorMessage = null,
-                    updatedAt = System.currentTimeMillis()
-                )
-            )
-
-            val nextTask = if (_settingsState.value.autoOpenNextReviewTask) {
-                libraryRepository.getNextNeedReviewTask(
-                    currentTaskId = task.id,
-                    currentUpdatedAt = task.updatedAt,
-                    sourceIds = currentSourceIds()
-                )
-            } else {
-                null
-            }
-
-            _matchTaskDetailState.update {
-                it.copy(
-                    isBinding = false,
-                    error = null
-                )
-            }
-
-            onAutoAdvance(nextTask)
-        }
-    }
-
-    fun markCurrentMatchTaskSkipped() {
-        val task = _matchTaskDetailState.value.task ?: return
-
-        viewModelScope.launch {
-            skipMatchTask(task)
-        }
-    }
-
-    fun skipMatchTaskFromList(task: MatchTaskEntity) {
-        viewModelScope.launch {
-            skipMatchTask(task)
-            refreshMatchTaskFilterCountsOnce()
-        }
-    }
-
-    fun skipUnqueuedBook(book: BookItem) {
-        val root = book.sourceId
-        if (root.isBlank()) return
-
-        viewModelScope.launch {
-            val taskId = libraryRepository.createMatchTask(
-                book = book,
-                libraryRootUriString = root,
-                query = buildMatchQueryFromName(book.displayName),
-                localPageCount = null
-            )
-            val task = libraryRepository.getMatchTask(taskId) ?: return@launch
-
-            libraryRepository.updateMatchTask(
-                task.copy(
-                    status = MatchTaskStatus.Skipped,
-                    errorMessage = SKIPPED_FROM_UNQUEUED_MESSAGE,
-                    updatedAt = System.currentTimeMillis()
-                )
-            )
-
-            refreshMatchTaskFilterCountsOnce()
-        }
-    }
-
-    fun cancelSkippedMatchTask(task: MatchTaskEntity) {
-        if (task.status != MatchTaskStatus.Skipped) return
-
-        viewModelScope.launch {
-            if (task.errorMessage == SKIPPED_FROM_UNQUEUED_MESSAGE) {
-                libraryRepository.deleteMatchTask(task.id)
-            } else {
-                libraryRepository.updateMatchTask(
-                    task.copy(
-                        status = MatchTaskStatus.Failed,
-                        errorMessage = "已取消跳过",
-                        updatedAt = System.currentTimeMillis()
-                    )
-                )
-            }
-
-            refreshMatchTaskFilterCountsOnce()
-        }
-    }
-
-    private suspend fun skipMatchTask(task: MatchTaskEntity) {
-        libraryRepository.updateMatchTask(
-            task.copy(
-                status = MatchTaskStatus.Skipped,
-                errorMessage = "用户手动标记跳过",
-                updatedAt = System.currentTimeMillis()
-            )
-        )
-    }
-
-    fun retryFailedMatchTasksExceptNoCandidates() {
-        if (_libraryState.value.isBatchMatching) return
-
-        viewModelScope.launch {
-            _libraryState.update {
-                it.copy(
-                    isBatchMatching = true,
-                    error = null
-                )
-            }
-
-            val sourceIds = currentSourceIds()
-
-            if (_libraryState.value.librarySources.isEmpty()) {
-                _libraryState.update {
-                    it.copy(
-                        isBatchMatching = false,
-                        error = "请先选择书库目录"
-                    )
-                }
-                return@launch
-            }
-
-            val failedTasks: List<MatchTaskEntity> = try {
-                libraryRepository.getMatchTasksByStatusesForSourceIds(
-                    sourceIds = sourceIds,
-                    statuses = listOf(MatchTaskStatus.Failed)
-                )
-            } catch (e: Exception) {
-                _libraryState.update {
-                    it.copy(
-                        isBatchMatching = false,
-                        error = e.message ?: "读取失败任务失败"
-                    )
-                }
-                return@launch
-            }
-
-            val retryableTasks = failedTasks.filterNot { task ->
-                isNoCandidateSearchError(task.errorMessage)
-            }
-
-            if (retryableTasks.isEmpty()) {
-                _libraryState.update {
-                    it.copy(
-                        isBatchMatching = false,
-                        error = "没有可重试的失败任务"
-                    )
-                }
-
-                setHomeTab(HomeTab.Tasks)
-                setMatchTaskFilter(MatchTaskFilter.Failed)
-                return@launch
-            }
-
-            val batchThreads = batchMatchThreads()
-
-            for (chunk in retryableTasks.chunked(batchThreads)) {
-                chunk.map { task ->
-                    async {
-                        runCatching {
-                            retryOneMatchTask(task)
-                        }.onFailure {
-                            // 单个任务失败不影响其他任务
-                        }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (_matchTaskDetailState.value.task?.id == task.id) {
+                    _matchTaskDetailState.update {
+                        it.copy(isBinding = false, error = error.message ?: "保存匹配结果失败")
                     }
-                }.awaitAll()
+                }
             }
-
-            _libraryState.update {
-                it.copy(isBatchMatching = false)
-            }
-
-            refreshMatchTaskFilterCountsOnce()
-
-            setHomeTab(HomeTab.Tasks)
-            setMatchTaskFilter(MatchTaskFilter.All)
         }
     }
+
+    fun toggleTaskSkip(task: MatchTaskEntity) = editTask {
+        libraryRepository.toggleTaskSkip(task)
+    }
+
+    fun skipUnqueuedBook(book: BookItem) = editTask {
+        libraryRepository.skipUnqueued(book, buildMatchQueryFromName(book.displayName))
+    }
+
+    private fun editTask(action: suspend () -> Unit) {
+        if (_settingsState.value.databaseBusy) return
+        viewModelScope.launch {
+            try {
+                action()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _libraryState.update { it.copy(error = "更新任务失败：${error.message.orEmpty()}") }
+            }
+        }
+    }
+
+    fun retryFailedMatchTasksExceptNoCandidates() = retryFailed(excludeNoCandidates = true)
+
+    fun retryFailedMatchTasks() = retryFailed(excludeNoCandidates = false)
+
+    private fun retryFailed(excludeNoCandidates: Boolean) = launchMatchBatch(
+        title = if (excludeNoCandidates) "重试异常失败" else "重试全部失败",
+        emptyMessage = "当前范围没有可重试的失败任务",
+        load = { ids ->
+            val tasks = libraryRepository.getMatchTasksByStatusesForSourceIds(ids, listOf(MatchTaskStatus.Failed))
+            if (excludeNoCandidates) tasks.filterNot { isNoCandidateSearchError(it.errorMessage) } else tasks
+        },
+        process = ::retryOneMatchTask
+    )
 
     fun retryFailedMatchTask(task: MatchTaskEntity) {
         if (task.status != MatchTaskStatus.Failed) return
-
-        viewModelScope.launch {
-            runCatching {
-                retryOneMatchTask(task)
-            }.onFailure { e ->
-                _libraryState.update {
-                    it.copy(error = e.message ?: "重试失败")
-                }
-            }
-
-            refreshMatchTaskFilterCountsOnce()
-        }
+        launchMatchBatch(
+            title = "重试任务",
+            emptyMessage = "任务已变更，无需重试",
+            load = { listOfNotNull(libraryRepository.getMatchTask(task.id)?.takeIf { it.status == MatchTaskStatus.Failed }) },
+            process = ::retryOneMatchTask
+        )
     }
 
     fun clearSearchQuery() {
@@ -1760,28 +1286,9 @@ class AppViewModel(
 
         viewModelScope.launch {
             runCatching {
-                val source = libraryRepository.addOrUpdateLocalSource(uri)
-                prefs.edit()
-                    .putString(KEY_FOLDER_URI, source.rootUriString)
-                    .putString(KEY_SELECTED_SOURCE_SCOPE, sourceScopeKey(source.id))
-                    .apply()
-                _settingsState.update {
-                    it.copy(folderUriString = source.rootUriString)
-                }
-                _libraryState.update {
-                    it.copy(
-                        folderUriString = source.id,
-                        selectedSourceScopeKey = sourceScopeKey(source.id),
-                        currentDirectorySourceId = source.id,
-                        currentDirectoryPath = "",
-                        selectedTagKeys = emptySet(),
-                        searchQuery = "",
-                        error = null
-                    )
-                }
-                scanSource(source.id)
+                activateSource(libraryRepository.addOrUpdateLocalSource(uri))
             }.onFailure { e ->
-                _libraryState.update {
+                _settingsState.update {
                     it.copy(error = e.message ?: "添加目录失败")
                 }
             }
@@ -1789,24 +1296,30 @@ class AppViewModel(
     }
 
     fun openBookDetail(book: BookItem) {
-        _bookDetailState.value = BookDetailUiState(
-            book = book,
-            tags = emptyList()
-        )
-
-        viewModelScope.launch {
-            libraryRepository.observeTagsForBook(book.uriString).collect { tags ->
-                _bookDetailState.update {
-                    it.copy(tags = tags)
-                }
-            }
+        stopBookDetail()
+        _bookDetailState.value = BookDetailUiState(book = book)
+        bookDetailJob = viewModelScope.launch {
+            combine(
+                libraryRepository.observeBook(book.uriString),
+                libraryRepository.observeTagsForBook(book.uriString)
+            ) { current, tags -> BookDetailUiState(book = current ?: book, tags = tags) }
+                .collect { _bookDetailState.value = it }
         }
     }
 
+    fun stopBookDetail() {
+        bookDetailJob?.cancel()
+        bookDetailJob = null
+    }
+
+    private fun cancelBookWork() {
+        stopBookDetail()
+        coverRepairs.values.toList().forEach { it.cancel() }
+        coverRepairs.clear()
+    }
+
     fun setRemoveUnderscoreInMatchTitle(enabled: Boolean) {
-        prefs.edit()
-            .putBoolean(KEY_REMOVE_UNDERSCORE_IN_MATCH_TITLE, enabled)
-            .apply()
+        prefs.edit { putBoolean(KEY_REMOVE_UNDERSCORE_IN_MATCH_TITLE, enabled) }
 
         _settingsState.update {
             it.copy(removeUnderscoreInMatchTitle = enabled)
@@ -1814,9 +1327,7 @@ class AppViewModel(
     }
 
     fun setRemoveTrailingNumberSuffixInMatchTitle(enabled: Boolean) {
-        prefs.edit()
-            .putBoolean(KEY_REMOVE_TRAILING_NUMBER_SUFFIX_IN_MATCH_TITLE, enabled)
-            .apply()
+        prefs.edit { putBoolean(KEY_REMOVE_TRAILING_NUMBER_SUFFIX_IN_MATCH_TITLE, enabled) }
 
         _settingsState.update {
             it.copy(removeTrailingNumberSuffixInMatchTitle = enabled)
@@ -1831,8 +1342,10 @@ class AppViewModel(
         viewModelScope.launch {
             runCatching {
                 libraryRepository.renameSource(sourceId, name)
+            }.onSuccess {
+                _settingsState.update { it.copy(message = "已重命名来源", error = null) }
             }.onFailure { e ->
-                _libraryState.update {
+                _settingsState.update {
                     it.copy(error = e.message ?: "重命名目录失败")
                 }
             }
@@ -1843,190 +1356,91 @@ class AppViewModel(
         viewModelScope.launch {
             runCatching {
                 libraryRepository.removeSourceConfiguration(sourceId)
-                if (_libraryState.value.currentDirectorySourceId == sourceId) {
-                    _libraryState.update {
-                        it.copy(
-                            currentDirectorySourceId = null,
-                            currentDirectoryPath = ""
-                        )
-                    }
-                }
+            }.onSuccess {
+                _settingsState.update { it.copy(message = "已解绑来源，作品缓存已保留", error = null) }
             }.onFailure { e ->
-                _libraryState.update {
+                _settingsState.update {
                     it.copy(error = e.message ?: "删除目录来源失败")
                 }
             }
         }
     }
 
-    fun cleanupOrphanedRecords() {
-        viewModelScope.launch {
-            runCatching {
-                libraryRepository.cleanupOrphanedRecords(currentSourceIds())
-            }.onSuccess { result ->
-                _libraryState.update {
-                    it.copy(
-                        error = "已清理 ${result.mediaRecordsDeleted} 条媒体记录、" +
-                            "${result.folderRecordsDeleted} 条目录缓存"
-                    )
-                }
-                refreshLibraryBooks()
-                observeTagItems()
-                observeMatchTasks()
-                observeMatchTaskFilterCounts()
-                observeDirectory()
-            }.onFailure { e ->
-                _libraryState.update {
-                    it.copy(error = e.message ?: "清理数据库记录失败")
-                }
-            }
-        }
+    fun openBook(book: BookItem) {
+        reader.open(book, remoteArchiveSettings())
     }
 
-    fun openBook(book: BookItem) {
-        readerOpenJob?.cancel()
-        readerArchiveSession?.close()
-        readerArchiveSession = null
-        _readerState.value = ReaderUiState(
-            book = book,
-            isOpening = true
-        )
+    private var matchIndexJob: Job? = null
+    private var matchSearchJob: Job? = null
+    private var matchBindJob: Job? = null
 
-        readerOpenJob = viewModelScope.launch {
-            try {
-                val archiveUri = Uri.parse(book.uriString)
-                val isRemote = _libraryState.value.librarySources
-                    .firstOrNull { it.id == book.sourceId }
-                    ?.type == LibrarySourceType.WebDav
-                val remoteSession = if (isRemote) {
-                    libraryRepository.openRemoteArchiveSession(
-                        book = book,
-                        settings = remoteArchiveSettings(),
-                        allowFullDownload = true
-                    ) { progress ->
-                        _readerState.update { it.copy(remoteProgress = progress) }
-                    }.also { readerArchiveSession = it }
-                } else {
-                    null
-                }
-                val pages = remoteSession?.listPages()
-                    ?: ComicArchiveReader.listPages(app, archiveUri)
-
-                if (pages.isEmpty()) {
-                    _readerState.value = ReaderUiState(
-                        book = book,
-                        pages = emptyList(),
-                        isOpening = false,
-                        error = "压缩包内没有找到可阅读图片"
-                    )
-                    return@launch
-                }
-
-                val initialFiles = mutableMapOf<Int, File>()
-                val initialInfos = mutableMapOf<Int, PageInfo>()
-
-                // 关键：打开本子时先加载前 3 页，减少第一次右滑黑屏
-                for (index in 0..2) {
-                    if (index !in pages.indices) continue
-
-                    val extracted = remoteSession?.extractPage(pages[index], index)
-                        ?: ComicArchiveReader.extractPageWithInfo(
-                            context = app,
-                            archiveUri = archiveUri,
-                            entryName = pages[index],
-                            pageIndex = index
-                        )
-
-                    if (extracted != null) {
-                        initialFiles[index] = extracted.file
-                        initialInfos[index] = extracted.info
-                    }
-                }
-
-                _readerState.value = ReaderUiState(
-                    book = book,
-                    pages = pages,
-                    pageIndex = 0,
-                    pageFiles = initialFiles,
-                    pageInfos = initialInfos,
-                    isOpening = false,
-                    remoteProgress = null
-                )
-
-                preloadAround(0)
-            } catch (e: Exception) {
-                _readerState.value = ReaderUiState(
-                    book = book,
-                    isOpening = false,
-                    error = e.message ?: "打开失败"
-                )
-            }
-        }
+    fun leaveMatch() {
+        matchIndexJob?.cancel()
+        matchSearchJob?.cancel()
+        matchBindJob?.cancel()
     }
 
     fun startMatchFromTask(task: MatchTaskEntity) {
-        val query = buildMatchQueryFromName(task.displayName)
-
-        _matchState.value = MatchUiState(
-            book = BookItem(
-                displayName = task.displayName,
-                uriString = task.bookUriString,
-                coverFilePath = task.coverFilePath
-            ),
-            sourceTaskId = task.id,
-            query = query,
-            localPageCount = task.localPageCount,
-            candidates = emptyList(),
-            isSearching = false,
-            error = null
-        )
+        leaveMatch()
+        _matchState.value = MatchUiState(sourceTaskId = task.id)
+        matchIndexJob = viewModelScope.launch {
+            try {
+                val book = libraryRepository.getBookByUriString(task.bookUriString)
+                    ?: error("作品已移动或不存在，请重新扫描目录")
+                prepareMatch(book, task)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _matchState.update { it.copy(error = error.message ?: "无法读取作品") }
+            }
+        }
     }
 
     fun startMatch(book: BookItem) {
-        val query = buildMatchQueryFromName(book.displayName)
+        leaveMatch()
+        matchIndexJob = viewModelScope.launch { prepareMatch(book, null) }
+    }
 
+    private suspend fun prepareMatch(book: BookItem, task: MatchTaskEntity?) {
+        val known = book.localPageCount ?: task?.localPageCount
         _matchState.value = MatchUiState(
             book = book,
-            query = query,
-            localPageCount = null
+            sourceTaskId = task?.id,
+            query = buildMatchQueryFromName(book.displayName),
+            localPageCount = known
         )
-
-        viewModelScope.launch {
-            val pageCountResult = runCatching {
-                libraryRepository.resolveLocalPageCount(
-                    book = book,
-                    settings = remoteArchiveSettings(),
-                    allowFullDownload = true,
-                    onProgress = { progress ->
-                        _matchState.update { current ->
-                            if (current.book?.uriString == book.uriString) {
-                                current.copy(remoteProgress = progress)
-                            } else {
-                                current
-                            }
-                        }
-                    }
+        if (known != null && known > 0) return
+        try {
+            val count = libraryRepository.resolveLocalPageCount(
+                book, remoteArchiveSettings(), allowFullDownload = true
+            ) { progress ->
+                _matchState.update {
+                    if (it.book?.uriString == book.uriString) it.copy(remoteProgress = progress) else it
+                }
+            }
+            _matchState.update {
+                it.copy(
+                    localPageCount = count,
+                    remoteProgress = null,
+                    candidates = prepareHitomiCandidates(it.candidates, count)
                 )
             }
-            val pageCount = pageCountResult.getOrNull()
-
-            _matchState.update { state ->
-                if (state.book?.uriString == book.uriString) {
-                    state.copy(
-                        localPageCount = pageCount,
-                        remoteProgress = null,
-                        error = pageCountResult.exceptionOrNull()?.message
-                    )
-                } else {
-                    state
-                }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            _matchState.update {
+                it.copy(remoteProgress = null, error = it.error ?: error.message ?: "无法读取本地页数")
             }
         }
     }
 
     fun updateMatchQuery(query: String) {
-        _matchState.update {
-            it.copy(query = query)
+        _matchState.update { state ->
+            if (state.isSearching || state.isBinding || query == state.query) state
+            else state.copy(
+                query = query, candidates = emptyList(), error = null,
+                searchDiagnosticSummary = null, searchDiagnosticRaw = null, showSearchDiagnosticRaw = false
+            )
         }
     }
 
@@ -2052,6 +1466,7 @@ class AppViewModel(
 
     fun searchMatch() {
         val state = _matchState.value
+        if (state.isSearching || state.isBinding) return
         val query = state.query.trim()
 
         if (query.isBlank()) {
@@ -2077,7 +1492,7 @@ class AppViewModel(
             )
         }
 
-        viewModelScope.launch {
+        matchSearchJob = viewModelScope.launch {
             val result = runCatching {
                 hitomiRepository.searchTitle(
                     title = query,
@@ -2085,6 +1500,7 @@ class AppViewModel(
                 )
             }
 
+            ensureActive()
             result.onSuccess { searchResult ->
                 val rawCandidates = searchResult.books
                 val candidates = prepareHitomiCandidates(
@@ -2144,23 +1560,20 @@ class AppViewModel(
     ) {
         val state = _matchState.value
         val book = state.book ?: return
-        if (state.isBinding) return
+        if (state.isBinding || state.isSearching) return
 
         _matchState.update { it.copy(isBinding = true, error = null) }
-        viewModelScope.launch {
+        matchBindJob = viewModelScope.launch {
             try {
-                libraryRepository.bindHitomiMeta(
-                    uriString = book.uriString,
-                    meta = meta
-                )
-
-                updateRelatedMatchTasksAfterBind(
+                libraryRepository.bindManualMatch(
                     book = book,
                     meta = meta,
                     sourceTaskId = state.sourceTaskId,
+                    query = state.query.trim().ifEmpty { meta.id },
+                    localPageCount = state.localPageCount,
                     candidates = state.candidates
                 )
-
+                matchIndexJob?.cancel()
                 _matchState.update {
                     it.copy(isBinding = false, error = null)
                 }
@@ -2175,126 +1588,6 @@ class AppViewModel(
                     )
                 }
             }
-        }
-    }
-
-    private suspend fun updateRelatedMatchTasksAfterBind(
-        book: BookItem,
-        meta: HitomiBookMeta,
-        sourceTaskId: Long?,
-        candidates: List<HitomiBookMeta>
-    ) {
-        val candidatesForTask = candidates.ifEmpty {
-            listOf(meta)
-        }
-
-        val targetTasks = if (sourceTaskId != null) {
-            listOfNotNull(
-                libraryRepository.getMatchTask(sourceTaskId)
-            )
-        } else {
-            libraryRepository.getMatchTasksByBookUri(book.uriString)
-                .filter { task ->
-                    task.status == MatchTaskStatus.Failed ||
-                            task.status == MatchTaskStatus.NeedReview ||
-                            task.status == MatchTaskStatus.Skipped ||
-                            task.status == MatchTaskStatus.Running ||
-                            task.status == MatchTaskStatus.Pending
-                }
-        }
-
-        for (task in targetTasks) {
-            libraryRepository.replaceCandidatesForTask(
-                taskId = task.id,
-                candidates = candidatesForTask,
-                selectedGalleryId = meta.id
-            )
-
-            libraryRepository.updateMatchTask(
-                task.copy(
-                    status = MatchTaskStatus.AutoMatched,
-                    matchedGalleryId = meta.id,
-                    candidateCount = candidatesForTask.size,
-                    errorMessage = null,
-                    updatedAt = System.currentTimeMillis()
-                )
-            )
-        }
-    }
-
-    fun retryFailedMatchTasks() {
-        if (_libraryState.value.isBatchMatching) return
-
-        viewModelScope.launch {
-            _libraryState.update {
-                it.copy(
-                    isBatchMatching = true,
-                    error = null
-                )
-            }
-
-            val sourceIds = currentSourceIds()
-
-            if (_libraryState.value.librarySources.isEmpty()) {
-                _libraryState.update {
-                    it.copy(
-                        isBatchMatching = false,
-                        error = "请先选择书库目录"
-                    )
-                }
-                return@launch
-            }
-
-            val failedTasks: List<MatchTaskEntity> = try {
-                libraryRepository.getMatchTasksByStatusesForSourceIds(
-                    sourceIds = sourceIds,
-                    statuses = listOf(MatchTaskStatus.Failed)
-                )
-            } catch (e: Exception) {
-                _libraryState.update {
-                    it.copy(
-                        isBatchMatching = false,
-                        error = e.message ?: "读取失败任务失败"
-                    )
-                }
-                return@launch
-            }
-
-            if (failedTasks.isEmpty()) {
-                _libraryState.update {
-                    it.copy(
-                        isBatchMatching = false,
-                        error = "没有失败任务需要重试"
-                    )
-                }
-
-                setHomeTab(HomeTab.Tasks)
-                setMatchTaskFilter(MatchTaskFilter.Failed)
-                return@launch
-            }
-
-            val batchThreads = batchMatchThreads()
-
-            for (chunk in failedTasks.chunked(batchThreads)) {
-                chunk.map { task ->
-                    async {
-                        runCatching {
-                            retryOneMatchTask(task)
-                        }.onFailure {
-                            // 单个任务失败不影响其他任务
-                        }
-                    }
-                }.awaitAll()
-            }
-
-            _libraryState.update {
-                it.copy(isBatchMatching = false)
-            }
-
-            refreshMatchTaskFilterCountsOnce()
-
-            setHomeTab(HomeTab.Tasks)
-            setMatchTaskFilter(MatchTaskFilter.All)
         }
     }
 
@@ -2321,6 +1614,7 @@ class AppViewModel(
     }
 
     fun matchById() {
+        if (_matchState.value.isSearching || _matchState.value.isBinding) return
         val rawInput = _matchState.value.query.trim()
 
         val galleryId = Regex("\\d+")
@@ -2339,7 +1633,7 @@ class AppViewModel(
             return
         }
 
-        viewModelScope.launch {
+        matchSearchJob = viewModelScope.launch {
             _matchState.update {
                 it.copy(
                     isSearching = true,
@@ -2355,6 +1649,7 @@ class AppViewModel(
                 hitomiRepository.fetchMetaById(galleryId)
             }.getOrNull()
 
+            ensureActive()
             if (meta == null) {
                 _matchState.update {
                     it.copy(
@@ -2390,114 +1685,118 @@ class AppViewModel(
         }
     }
 
-    fun exportDatabase(uri: Uri) {
+    fun clearSettingsMessage() {
+        _settingsState.update { it.copy(message = null, error = null) }
+    }
+
+    private fun runDatabaseAction(action: suspend () -> String) {
+        if (_settingsState.value.databaseBusy || _settingsState.value.isTestingWebDav) return
+        if (_libraryState.value.isScanning || _libraryState.value.isBatchMatching) {
+            _settingsState.update { it.copy(error = "请等待扫描或批量匹配结束", message = null) }
+            return
+        }
+        _settingsState.update { it.copy(databaseBusy = true, message = null, error = null) }
         viewModelScope.launch {
             try {
-                libraryRepository.exportDatabaseTo(uri)
-
-                _libraryState.update {
-                    it.copy(error = "数据库已导出")
-                }
-            } catch (e: Exception) {
-                _libraryState.update {
-                    it.copy(error = e.message ?: "导出数据库失败")
-                }
+                val message = action()
+                _settingsState.update { it.copy(message = message) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _settingsState.update { it.copy(error = error.message ?: "数据库操作失败") }
+            } finally {
+                _settingsState.update { it.copy(databaseBusy = false) }
             }
         }
     }
 
-    fun importDatabase(uri: Uri) {
-        if (_libraryState.value.isScanning || _libraryState.value.isBatchMatching) {
-            _libraryState.update {
-                it.copy(error = "请等待扫描或批量匹配结束后再导入数据库")
-            }
-            return
+    fun clearDatabase() = runDatabaseAction {
+        stopDatabaseObservers()
+        try {
+            libraryRepository.clearDatabase()
+            "数据库已清空"
+        } finally {
+            reloadAfterDatabaseSwap()
         }
-        viewModelScope.launch {
-            stopDatabaseObservers()
-            try {
-                val result = libraryRepository.importDatabaseFrom(uri)
-                prefs.edit()
-                    .putBoolean(KEY_LOCAL_ARCHIVE_AVAILABILITY_CHECK_V3, true)
-                    .apply()
-                _libraryState.update {
-                    it.copy(error =
-                        "数据库已导入（版本 ${result.databaseVersion}，" +
-                            "${result.importedBytes} 字节）；旧记录已保留并暂时隐藏，" +
-                            "重新绑定目录并扫描后会按文件名和大小恢复"
-                    )
-                }
-            } catch (e: Exception) {
-                _libraryState.update {
-                    it.copy(error = e.message ?: "导入数据库失败")
-                }
-            } finally {
-                reloadAfterDatabaseSwap()
-            }
+    }
+
+    fun exportDatabase(uri: Uri) = runDatabaseAction {
+        libraryRepository.exportDatabaseTo(uri)
+        "数据库已导出"
+    }
+
+    fun importDatabase(uri: Uri) = runDatabaseAction {
+        stopDatabaseObservers()
+        try {
+            val result = libraryRepository.importDatabaseFrom(uri)
+            prefs.edit { putBoolean(KEY_LOCAL_ARCHIVE_AVAILABILITY_CHECK_V3, true) }
+            "数据库已导入（版本 ${result.databaseVersion}），重新扫描后按文件名和大小恢复绑定"
+        } finally {
+            reloadAfterDatabaseSwap()
         }
+    }
+
+    fun cleanupOrphanedRecords() = runDatabaseAction {
+        val result = libraryRepository.cleanupOrphanedRecords(currentSourceIds())
+        refreshSourceObservers()
+        "已清理 ${result.mediaRecordsDeleted} 条媒体记录、${result.folderRecordsDeleted} 条目录缓存"
     }
 
     fun closeReader() {
-        readerOpenJob?.cancel()
-        readerOpenJob = null
-        readerArchiveSession?.close()
-        readerArchiveSession = null
-        _readerState.value = ReaderUiState()
+        reader.close()
         refreshRemoteCacheUsage()
     }
 
-    fun saveWebDavSource(form: WebDavSourceForm) {
-        viewModelScope.launch {
-            runCatching { libraryRepository.saveWebDavSource(form) }
-                .onSuccess { source ->
-                    _settingsState.update {
-                        it.copy(webDavMessage = "已保存 ${source.name}")
-                    }
-                    scanSource(source.id)
-                }
-                .onFailure { error ->
-                    _settingsState.update {
-                        it.copy(webDavMessage = error.message ?: "保存 WebDAV 失败")
-                    }
-                }
-        }
-    }
+    fun saveWebDavSource(form: WebDavSourceForm) = submitNetworkSource(form, save = true)
 
-    fun testWebDavSource(form: WebDavSourceForm) {
-        if (_settingsState.value.isTestingWebDav) return
-        _settingsState.update { it.copy(isTestingWebDav = true, webDavMessage = null) }
+    fun testWebDavSource(form: WebDavSourceForm) = submitNetworkSource(form, save = false)
+
+    private fun submitNetworkSource(form: WebDavSourceForm, save: Boolean) {
+        if (_settingsState.value.isTestingWebDav || _settingsState.value.databaseBusy) return
+        _settingsState.update { it.copy(isTestingWebDav = true, webDavMessage = null, networkRequestFailed = false) }
         viewModelScope.launch {
-            runCatching { libraryRepository.testWebDavSource(form) }
-                .onSuccess { message ->
-                    _settingsState.update {
-                        it.copy(isTestingWebDav = false, webDavMessage = message)
-                    }
+            try {
+                if (!save) {
+                    val message = libraryRepository.testWebDavSource(form)
+                    _settingsState.update { it.copy(webDavMessage = message) }
+                    return@launch
                 }
-                .onFailure { error ->
-                    _settingsState.update {
-                        it.copy(
-                            isTestingWebDav = false,
-                            webDavMessage = error.message ?: "WebDAV 连接测试失败"
-                        )
-                    }
+                val previous = _settingsState.value.librarySources.find { it.id == form.editingSourceId }
+                val source = libraryRepository.saveWebDavSource(form)
+                _settingsState.update {
+                    it.copy(networkSourceSaveRevision = it.networkSourceSaveRevision + 1, message = "已保存 ${source.name}")
                 }
+                when {
+                    previous == null -> activateSource(source)
+                    previous.toNetworkForm().copy(name = form.name) != form ||
+                        previous.lastCompletedScanAt == AWAITING_RESCAN -> scanSources(listOf(source.id))
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val message = error.message ?: if (save) "保存网络盘失败" else "网络盘连接测试失败"
+                _settingsState.update { it.copy(webDavMessage = message, networkRequestFailed = true) }
+            } finally {
+                _settingsState.update { it.copy(isTestingWebDav = false) }
+            }
         }
     }
 
     private fun stopDatabaseObservers() {
+        bookPagingQuery.value = BookPagingQuery(databaseGeneration = databaseGeneration)
+        leaveMatch()
+        cancelBookWork()
         scanCoordinator.cancel()
         libraryObserveJob?.cancel()
         sourceObserveJob?.cancel()
-        directoryFolderObserveJob?.cancel()
-        directoryBookObserveJob?.cancel()
+        directoryObserveJob?.cancel()
         tagObserveJob?.cancel()
         taskObserveJob?.cancel()
         taskCountObserveJob?.cancel()
-        matchTaskDetailJob?.cancel()
-        matchTaskCandidateJob?.cancel()
+        closeMatchTaskDetail()
     }
 
-    fun reloadAfterDatabaseSwap() {
+    private suspend fun reloadAfterDatabaseSwap() {
         stopDatabaseObservers()
         databaseGeneration += 1L
         bookPagingQuery.value = BookPagingQuery(
@@ -2507,13 +1806,14 @@ class AppViewModel(
         _bookDetailState.value = BookDetailUiState()
         _matchTaskDetailState.value = MatchTaskDetailUiState()
         _matchState.value = MatchUiState()
-        _readerState.value = ReaderUiState()
+        reader.close()
         _libraryState.update {
             it.copy(
-                books = emptyList(),
                 bookCount = 0,
                 librarySources = emptyList(),
                 sourceScopes = emptyList(),
+                currentDirectoryPath = "",
+                currentDirectorySourceId = null,
                 directoryFolders = emptyList(),
                 directoryBooks = emptyList(),
                 tagItems = emptyList(),
@@ -2524,8 +1824,7 @@ class AppViewModel(
                 searchQuery = ""
             )
         }
-        recoverInterruptedMatchTasks()
-        observeSources()
+        resumeDatabase()
     }
 
     private fun cleanFileName(
@@ -2560,92 +1859,54 @@ class AppViewModel(
             .trim()
     }
 
-    fun onReaderPageChanged(index: Int) {
-        val state = _readerState.value
-        if (state.pages.isEmpty()) return
-        if (index !in state.pages.indices) return
+    fun onReaderPageChanged(index: Int) = reader.select(index)
 
-        _readerState.update {
-            it.copy(pageIndex = index)
-        }
-
-        preloadAround(index)
-    }
-
-    fun ensureReaderPageLoaded(index: Int) {
-        ensurePageLoaded(index)
-    }
+    fun ensureReaderPageLoaded(index: Int) = reader.preview(index)
 
     fun scanSource(sourceId: String) {
         scanSources(listOf(sourceId))
     }
 
-    private fun scanSources(sourceIds: List<String>) {
-        val targetSourceIds = if (sourceIds.isEmpty()) {
-            _libraryState.value.librarySources.map { it.id }
-        } else {
-            sourceIds
-        }
+    fun cancelScan() {
+        val progress = _libraryState.value.scanProgress ?: return
+        if (progress.stopping) return
+        _libraryState.update { it.copy(scanProgress = it.scanProgress?.copy(stopping = true)) }
+        scanCoordinator.cancel()
+    }
 
-        if (targetSourceIds.isEmpty()) {
-            _libraryState.update { it.copy(error = "请先添加书库目录") }
-            return
+    fun dismissLibraryError() {
+        _libraryState.update { it.copy(error = null) }
+    }
+
+    private fun scanSources(sourceIds: List<String>) {
+        if (_settingsState.value.databaseBusy) return
+        val sources = _libraryState.value.librarySources
+        fun finish(message: String? = null, error: String? = null) {
+            _libraryState.update { it.copy(scanProgress = null, error = error) }
+            _settingsState.update { it.copy(message = message, error = null) }
+            refreshSourceObservers()
         }
 
         scanCoordinator.launch(
+            sources = sources,
+            sourceIds = sourceIds,
             onStarted = {
-                _libraryState.update {
-                    it.copy(
-                        isScanning = true,
-                        scanDone = 0,
-                        scanTotal = 0,
-                        scanCurrentName = null,
-                        error = null
-                    )
+                clearSettingsMessage()
+                _libraryState.update { it.copy(scanProgress = ScanProgress(), error = null) }
+            },
+            scan = { sourceId ->
+                val sourceName = sources.firstOrNull { it.id == sourceId }?.name
+                libraryRepository.scanSource(sourceId, remoteArchiveSettings()) { progress ->
+                    _libraryState.update { state ->
+                        if (state.scanProgress?.stopping == false) {
+                            state.copy(scanProgress = progress.copy(sourceName = sourceName))
+                        } else state
+                    }
                 }
             },
-            scan = {
-                for (sourceId in targetSourceIds) {
-                    libraryRepository.scanSource(
-                        sourceId = sourceId,
-                        remoteSettings = remoteArchiveSettings(),
-                        onProgress = { progress ->
-                            _libraryState.update {
-                                it.copy(
-                                    scanDone = progress.done,
-                                    scanTotal = progress.total,
-                                    scanCurrentName = progress.currentName
-                                )
-                            }
-                        }
-                    )
-                }
-            },
-            onCompleted = {
-                _libraryState.update {
-                    it.copy(
-                        isScanning = false,
-                        scanCurrentName = null
-                    )
-                }
-
-                refreshLibraryBooks()
-                observeTagItems()
-                observeMatchTasks()
-                observeMatchTaskFilterCounts()
-                observeDirectory()
-            },
-            onFailed = { error ->
-                _libraryState.update {
-                    it.copy(
-                        isScanning = false,
-                        scanDone = 0,
-                        scanTotal = 0,
-                        scanCurrentName = null,
-                        error = error.message ?: "扫描失败"
-                    )
-                }
-            }
+            onCompleted = { finish(message = "扫描完成") },
+            onCancelled = { finish(message = "已停止扫描") },
+            onFailed = { error -> finish(error = error.message ?: "扫描失败") }
         )
     }
 
@@ -2678,77 +1939,8 @@ class AppViewModel(
         }
     }
 
-    private fun ensurePageLoaded(index: Int) {
-        val state = _readerState.value
-        val book = state.book ?: return
-        val pages = state.pages
-
-        if (index !in pages.indices) return
-        if (state.pageFiles.containsKey(index)) return
-        if (state.loadingPageIndices.contains(index)) return
-
-        _readerState.update {
-            it.copy(
-                loadingPageIndices = it.loadingPageIndices + index,
-                error = null
-            )
-        }
-
-        viewModelScope.launch {
-            try {
-                val entryName = pages[index]
-
-                val extracted = readerArchiveSession?.extractPage(entryName, index)
-                    ?: ComicArchiveReader.extractPageWithInfo(
-                        context = app,
-                        archiveUri = Uri.parse(book.uriString),
-                        entryName = entryName,
-                        pageIndex = index
-                    )
-
-                _readerState.update { current ->
-                    val newFiles = if (extracted != null) {
-                        current.pageFiles + (index to extracted.file)
-                    } else {
-                        current.pageFiles
-                    }
-
-                    val newInfos = if (extracted != null) {
-                        current.pageInfos + (index to extracted.info)
-                    } else {
-                        current.pageInfos
-                    }
-
-                    current.copy(
-                        pageFiles = newFiles,
-                        pageInfos = newInfos,
-                        loadingPageIndices = current.loadingPageIndices - index,
-                        error = if (extracted == null && index == current.pageIndex) {
-                            "页面读取失败"
-                        } else {
-                            current.error
-                        }
-                    )
-                }
-            } catch (e: Exception) {
-                _readerState.update { current ->
-                    current.copy(
-                        loadingPageIndices = current.loadingPageIndices - index,
-                        error = if (index == current.pageIndex) {
-                            e.message ?: "页面读取失败"
-                        } else {
-                            current.error
-                        }
-                    )
-                }
-            }
-        }
-    }
-
     fun setShowTagNamespacePrefix(show: Boolean) {
-        prefs.edit()
-            .putBoolean(KEY_SHOW_TAG_NAMESPACE_PREFIX, show)
-            .apply()
+        prefs.edit { putBoolean(KEY_SHOW_TAG_NAMESPACE_PREFIX, show) }
 
         _settingsState.update {
             it.copy(showTagNamespacePrefix = show)
@@ -2756,9 +1948,7 @@ class AppViewModel(
     }
 
     fun setDistinguishGenderTags(enabled: Boolean) {
-        prefs.edit()
-            .putBoolean(KEY_DISTINGUISH_GENDER_TAGS, enabled)
-            .apply()
+        prefs.edit { putBoolean(KEY_DISTINGUISH_GENDER_TAGS, enabled) }
 
         _settingsState.update {
             it.copy(distinguishGenderTags = enabled)
@@ -2773,9 +1963,7 @@ class AppViewModel(
     }
 
     fun setAutoMatchSingleResult(enabled: Boolean) {
-        prefs.edit()
-            .putBoolean(KEY_AUTO_MATCH_SINGLE_RESULT, enabled)
-            .apply()
+        prefs.edit { putBoolean(KEY_AUTO_MATCH_SINGLE_RESULT, enabled) }
 
         _settingsState.update {
             it.copy(autoMatchSingleResult = enabled)
@@ -2783,25 +1971,15 @@ class AppViewModel(
     }
 
     fun setAutoMatchSamePageFirst(enabled: Boolean) {
-        prefs.edit()
-            .putBoolean(KEY_AUTO_MATCH_SAME_PAGE_FIRST, enabled)
-            .apply()
+        prefs.edit { putBoolean(KEY_AUTO_MATCH_SAME_PAGE_FIRST, enabled) }
 
         _settingsState.update {
             it.copy(autoMatchSamePageFirst = enabled)
         }
     }
 
-    fun setSettingsTab(tab: SettingsTab) {
-        _settingsState.update {
-            it.copy(settingsTab = tab)
-        }
-    }
-
     fun setAutoOpenNextReviewTask(enabled: Boolean) {
-        prefs.edit()
-            .putBoolean(KEY_AUTO_OPEN_NEXT_REVIEW_TASK, enabled)
-            .apply()
+        prefs.edit { putBoolean(KEY_AUTO_OPEN_NEXT_REVIEW_TASK, enabled) }
 
         _settingsState.update {
             it.copy(autoOpenNextReviewTask = enabled)
@@ -2809,9 +1987,7 @@ class AppViewModel(
     }
 
     fun setAutoMatchExactTitle(enabled: Boolean) {
-        prefs.edit()
-            .putBoolean(KEY_AUTO_MATCH_EXACT_TITLE, enabled)
-            .apply()
+        prefs.edit { putBoolean(KEY_AUTO_MATCH_EXACT_TITLE, enabled) }
 
         _settingsState.update {
             it.copy(autoMatchExactTitle = enabled)
@@ -2819,9 +1995,7 @@ class AppViewModel(
     }
 
     fun setAutoMatchUniqueSamePage(enabled: Boolean) {
-        prefs.edit()
-            .putBoolean(KEY_AUTO_MATCH_UNIQUE_SAME_PAGE, enabled)
-            .apply()
+        prefs.edit { putBoolean(KEY_AUTO_MATCH_UNIQUE_SAME_PAGE, enabled) }
 
         _settingsState.update {
             it.copy(autoMatchUniqueSamePage = enabled)
@@ -2831,9 +2005,7 @@ class AppViewModel(
     fun setFilteredMatchLanguages(raw: String) {
         val languages = parseFilteredMatchLanguages(raw)
 
-        prefs.edit()
-            .putString(KEY_FILTERED_MATCH_LANGUAGES, raw)
-            .apply()
+        prefs.edit { putString(KEY_FILTERED_MATCH_LANGUAGES, raw) }
 
         _settingsState.update {
             it.copy(
@@ -2848,60 +2020,16 @@ class AppViewModel(
         }
     }
 
-    fun setMatchSearchTimeoutSeconds(raw: String) {
-        val text = raw.filter { it.isDigit() }.take(3)
-        val parsed = text.toIntOrNull()
-
-        if (parsed == null) {
-            _settingsState.update {
-                it.copy(matchSearchTimeoutSecondsText = text)
-            }
-            return
-        }
-
-        val fixed = parsed.coerceIn(
-            MIN_MATCH_SEARCH_TIMEOUT_SECONDS,
-            MAX_MATCH_SEARCH_TIMEOUT_SECONDS
-        )
-
-        prefs.edit()
-            .putInt(KEY_MATCH_SEARCH_TIMEOUT_SECONDS, fixed)
-            .apply()
-
-        _settingsState.update {
-            it.copy(
-                matchSearchTimeoutSecondsText = text,
-                matchSearchTimeoutSeconds = fixed
-            )
-        }
+    fun setMatchSearchTimeoutSeconds(value: Int) {
+        val fixed = value.coerceIn(10..360)
+        prefs.edit { putInt(KEY_MATCH_SEARCH_TIMEOUT_SECONDS, fixed) }
+        _settingsState.update { it.copy(matchSearchTimeoutSeconds = fixed) }
     }
 
-    fun setBatchMatchThreads(raw: String) {
-        val text = raw.filter { it.isDigit() }.take(2)
-        val parsed = text.toIntOrNull()
-
-        if (parsed == null) {
-            _settingsState.update {
-                it.copy(batchMatchThreadsText = text)
-            }
-            return
-        }
-
-        val fixed = parsed.coerceIn(
-            MIN_BATCH_MATCH_THREADS,
-            MAX_BATCH_MATCH_THREADS
-        )
-
-        prefs.edit()
-            .putInt(KEY_BATCH_MATCH_THREADS, fixed)
-            .apply()
-
-        _settingsState.update {
-            it.copy(
-                batchMatchThreadsText = text,
-                batchMatchThreads = fixed
-            )
-        }
+    fun setBatchMatchThreads(value: Int) {
+        val fixed = value.coerceIn(1..6)
+        prefs.edit { putInt(KEY_BATCH_MATCH_THREADS, fixed) }
+        _settingsState.update { it.copy(batchMatchThreads = fixed) }
     }
 
     fun toggleSearchDiagnosticRaw() {
@@ -2911,9 +2039,7 @@ class AppViewModel(
     }
 
     fun setShowRematchButtonInLibrary(show: Boolean) {
-        prefs.edit()
-            .putBoolean(KEY_SHOW_REMATCH_BUTTON_IN_LIBRARY, show)
-            .apply()
+        prefs.edit { putBoolean(KEY_SHOW_REMATCH_BUTTON_IN_LIBRARY, show) }
 
         _settingsState.update {
             it.copy(showRematchButtonInLibrary = show)
@@ -2921,9 +2047,7 @@ class AppViewModel(
     }
 
     fun setOpenBookDirectlyInReader(enabled: Boolean) {
-        prefs.edit()
-            .putBoolean(KEY_OPEN_BOOK_DIRECTLY_IN_READER, enabled)
-            .apply()
+        prefs.edit { putBoolean(KEY_OPEN_BOOK_DIRECTLY_IN_READER, enabled) }
 
         _settingsState.update {
             it.copy(openBookDirectlyInReader = enabled)
@@ -2931,42 +2055,31 @@ class AppViewModel(
     }
 
     fun setShowGridCoverPlayButton(show: Boolean) {
-        prefs.edit()
-            .putBoolean(KEY_SHOW_GRID_COVER_PLAY_BUTTON, show)
-            .apply()
+        prefs.edit { putBoolean(KEY_SHOW_GRID_COVER_PLAY_BUTTON, show) }
 
         _settingsState.update {
             it.copy(showGridCoverPlayButton = show)
         }
     }
 
+    fun setThemeMode(mode: ThemeMode) {
+        prefs.edit { putString(KEY_THEME, mode.name) }
+        _settingsState.update { it.copy(themeMode = mode) }
+    }
+
     fun setLibraryLayoutMode(mode: LibraryLayoutMode) {
-        prefs.edit()
-            .putString(KEY_LIBRARY_LAYOUT_MODE, mode.name)
-            .apply()
+        prefs.edit { putString(KEY_LIBRARY_LAYOUT_MODE, mode.name) }
 
         _settingsState.update {
             it.copy(libraryLayoutMode = mode)
         }
-    }
-
-    fun toggleLibraryLayoutMode() {
-        val current = _settingsState.value.libraryLayoutMode
-        val next = when (current) {
-            LibraryLayoutMode.List -> LibraryLayoutMode.Grid
-            LibraryLayoutMode.Grid -> LibraryLayoutMode.Directory
-            LibraryLayoutMode.Directory -> LibraryLayoutMode.List
-        }
-
-        setLibraryLayoutMode(next)
+        observeDirectory()
     }
 
     fun setLibraryGridColumns(columns: Int) {
         val fixed = columns.coerceIn(2, 6)
 
-        prefs.edit()
-            .putInt(KEY_LIBRARY_GRID_COLUMNS, fixed)
-            .apply()
+        prefs.edit { putInt(KEY_LIBRARY_GRID_COLUMNS, fixed) }
 
         _settingsState.update {
             it.copy(libraryGridColumns = fixed)
@@ -2974,45 +2087,29 @@ class AppViewModel(
     }
 
     fun setRemoteArchiveReadMode(mode: RemoteArchiveReadMode) {
-        prefs.edit().putString(KEY_REMOTE_ARCHIVE_READ_MODE, mode.name).apply()
+        prefs.edit { putString(KEY_REMOTE_ARCHIVE_READ_MODE, mode.name) }
         _settingsState.update { it.copy(remoteArchiveReadMode = mode) }
     }
 
     fun setRemoteCachePolicy(policy: RemoteCachePolicy) {
-        prefs.edit().putString(KEY_REMOTE_CACHE_POLICY, policy.name).apply()
+        prefs.edit { putString(KEY_REMOTE_CACHE_POLICY, policy.name) }
         _settingsState.update { it.copy(remoteCachePolicy = policy) }
     }
 
-    fun setRemoteCacheLimitMb(raw: String) {
-        val text = raw.filter(Char::isDigit).take(5)
-        val value = text.toIntOrNull()
-        if (value == null) {
-            _settingsState.update { it.copy(remoteCacheLimitMbText = text) }
-            return
-        }
-        val fixed = value.coerceIn(128, 32768)
-        prefs.edit().putInt(KEY_REMOTE_CACHE_LIMIT_MB, fixed).apply()
-        _settingsState.update {
-            it.copy(remoteCacheLimitMbText = text, remoteCacheLimitMb = fixed)
-        }
+    fun setRemoteCacheLimitMb(value: Int) {
+        val fixed = value.coerceIn(128..32768)
+        prefs.edit { putInt(KEY_REMOTE_CACHE_LIMIT_MB, fixed) }
+        _settingsState.update { it.copy(remoteCacheLimitMb = fixed) }
     }
 
-    fun setRemoteRangeBlockSizeKb(raw: String) {
-        val text = raw.filter(Char::isDigit).take(4)
-        val value = text.toIntOrNull()
-        if (value == null) {
-            _settingsState.update { it.copy(remoteRangeBlockSizeKbText = text) }
-            return
-        }
-        val fixed = value.coerceIn(64, 4096)
-        prefs.edit().putInt(KEY_REMOTE_RANGE_BLOCK_SIZE_KB, fixed).apply()
-        _settingsState.update {
-            it.copy(remoteRangeBlockSizeKbText = text, remoteRangeBlockSizeKb = fixed)
-        }
+    fun setRemoteRangeBlockSizeKb(value: Int) {
+        val fixed = value.coerceIn(64..4096)
+        prefs.edit { putInt(KEY_REMOTE_RANGE_BLOCK_SIZE_KB, fixed) }
+        _settingsState.update { it.copy(remoteRangeBlockSizeKb = fixed) }
     }
 
     fun setAllowBatchRemoteFullDownload(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_ALLOW_BATCH_REMOTE_FULL_DOWNLOAD, enabled).apply()
+        prefs.edit { putBoolean(KEY_ALLOW_BATCH_REMOTE_FULL_DOWNLOAD, enabled) }
         _settingsState.update { it.copy(allowBatchRemoteFullDownload = enabled) }
     }
 
@@ -3021,12 +2118,12 @@ class AppViewModel(
             runCatching { libraryRepository.clearRemoteArchiveCache() }
                 .onSuccess {
                     _settingsState.update {
-                        it.copy(remoteCacheUsageBytes = 0L, webDavMessage = "远程压缩包缓存已清空")
+                        it.copy(remoteCacheUsageBytes = 0L, error = null, message = "远程压缩包缓存已清空")
                     }
                 }
                 .onFailure { error ->
                     _settingsState.update {
-                        it.copy(webDavMessage = error.message ?: "清理远程缓存失败")
+                        it.copy(error = error.message ?: "清理远程缓存失败", message = null)
                     }
                 }
         }
@@ -3065,13 +2162,6 @@ class AppViewModel(
         )
     }.getOrDefault(RemoteCachePolicy.Lru)
 
-    override fun onCleared() {
-        readerOpenJob?.cancel()
-        readerArchiveSession?.close()
-        readerArchiveSession = null
-        super.onCleared()
-    }
-
     private data class BookPagingQuery(
         val enabled: Boolean = false,
         val sourceIds: List<String> = emptyList(),
@@ -3096,6 +2186,7 @@ class AppViewModel(
         private const val KEY_SHOW_REMATCH_BUTTON_IN_LIBRARY = "show_rematch_button_in_library"
         private const val KEY_OPEN_BOOK_DIRECTLY_IN_READER = "open_book_directly_in_reader"
         private const val KEY_SHOW_GRID_COVER_PLAY_BUTTON = "show_grid_cover_play_button"
+        private const val KEY_THEME = "theme_mode"
         private const val KEY_LIBRARY_LAYOUT_MODE = "library_layout_mode"
         private const val KEY_LIBRARY_GRID_COLUMNS = "library_grid_columns"
         private const val KEY_BOOK_SORT_MODE = "book_sort_mode"
@@ -3114,6 +2205,5 @@ class AppViewModel(
         private const val DEFAULT_BATCH_MATCH_THREADS = 1
         private const val MIN_BATCH_MATCH_THREADS = 1
         private const val MAX_BATCH_MATCH_THREADS = 6
-        private const val SKIPPED_FROM_UNQUEUED_MESSAGE = "用户从未匹配列表手动跳过"
     }
 }

@@ -2,7 +2,8 @@ package com.ice.hitomimanager.data.model
 
 enum class LibrarySourceType {
     LocalSaf,
-    WebDav
+    WebDav,
+    Smb
 }
 
 enum class RemoteIndexMode {
@@ -40,10 +41,30 @@ data class LibrarySource(
     val lastCompletedScanAt: Long? = null
 ) {
     val isRemote: Boolean
-        get() = type == LibrarySourceType.WebDav
+        get() = type != LibrarySourceType.LocalSaf
+
+    // A rename or change of scan directory is not a change of login identity.
+    fun canReuseCredentialsFrom(previous: LibrarySource?): Boolean =
+        isRemote && previous != null && id == previous.id && type == previous.type &&
+            webDavBaseUrl == previous.webDavBaseUrl && webDavUsername == previous.webDavUsername &&
+            webDavAllowInsecureTls == previous.webDavAllowInsecureTls
 }
 
+internal fun LibrarySource.toNetworkForm() = WebDavSourceForm(
+    type = type,
+    editingSourceId = id,
+    name = name,
+    baseUrl = webDavBaseUrl.orEmpty(),
+    rootPath = webDavRootPath.orEmpty().ifBlank { "/" },
+    username = webDavUsername.orEmpty(),
+    allowInsecureTls = webDavAllowInsecureTls,
+    indexMode = remoteIndexMode,
+    connectTimeoutSecondsText = connectTimeoutSeconds.toString(),
+    readTimeoutSecondsText = readTimeoutSeconds.toString()
+)
+
 data class WebDavSourceForm(
+    val type: LibrarySourceType = LibrarySourceType.WebDav,
     val editingSourceId: String? = null,
     val name: String = "",
     val baseUrl: String = "",

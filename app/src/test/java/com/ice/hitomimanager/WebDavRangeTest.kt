@@ -30,7 +30,7 @@ class WebDavRangeTest {
             )
 
             val result = WebDavClient().readRange(
-                source = source,
+                source = source.copy(webDavBaseUrl = server.url("/").toString()),
                 password = null,
                 url = server.url("archive.cbz").toString(),
                 start = 2,
@@ -48,7 +48,7 @@ class WebDavRangeTest {
 
             assertThrows(RangeNotSupportedException::class.java) {
                 WebDavClient().readRange(
-                    source = source,
+                    source = source.copy(webDavBaseUrl = server.url("/").toString()),
                     password = null,
                     url = server.url("archive.cbz").toString(),
                     start = 2,
@@ -70,7 +70,7 @@ class WebDavRangeTest {
 
             assertThrows(RangeNotSupportedException::class.java) {
                 WebDavClient().readRange(
-                    source = source,
+                    source = source.copy(webDavBaseUrl = server.url("/").toString()),
                     password = null,
                     url = server.url("archive.cbz").toString(),
                     start = 2,

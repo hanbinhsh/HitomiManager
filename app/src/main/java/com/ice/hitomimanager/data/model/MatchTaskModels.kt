@@ -21,8 +21,8 @@ enum class MatchTaskFilter {
 
 enum class SettingsTab {
     Directory,
-    Reading,
     Display,
+    Reading,
     Match,
     Database
 }

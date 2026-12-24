@@ -1,232 +1,160 @@
 package com.ice.hitomimanager.domain.reader
 
+import com.ice.hitomimanager.domain.storage.replaceAtomically
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import com.ice.hitomimanager.data.model.PageInfo
 import com.ice.hitomimanager.domain.util.NaturalOrder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.File
-import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
 import java.util.zip.ZipInputStream
 
 object ComicArchiveReader {
+    data class ExtractedPage(val file: File, val info: PageInfo)
 
-    data class ExtractedPage(
-        val file: File,
-        val info: PageInfo
-    )
+    private val imageExtensions = setOf("jpg", "jpeg", "png", "webp", "gif")
 
-    private val imageExtensions = setOf(
-        "jpg",
-        "jpeg",
-        "png",
-        "webp",
-        "gif"
-    )
-
-    suspend fun listPages(
-        context: Context,
-        archiveUri: Uri
-    ): List<String> = withContext(Dispatchers.IO) {
-        val pages = mutableListOf<String>()
-
-        context.contentResolver.openInputStream(archiveUri)?.use { input ->
-            ZipInputStream(BufferedInputStream(input)).use { zip ->
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-
-                    if (!entry.isDirectory && isImageEntryName(entry.name)) {
-                        pages += entry.name
-                    }
-
-                    zip.closeEntry()
-                }
+    /** Open on Dispatchers.IO. Some document providers only expose a non-seekable pipe. */
+    fun openLocal(context: Context, uri: Uri, size: Long, lastModified: Long): ComicArchiveSession {
+        val key = archiveKey("local", uri.toString(), null, size, lastModified)
+        val input = try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.let {
+                ParcelFileDescriptor.AutoCloseInputStream(it)
             }
-        }
-
-        pages.sortedWith(NaturalOrder::compare)
-    }
-
-    suspend fun extractCoverToCache(
-        context: Context,
-        archiveUri: Uri
-    ): File? = withContext(Dispatchers.IO) {
-        val pages = listPages(context, archiveUri)
-        val firstPage = pages.firstOrNull() ?: return@withContext null
-
-        extractPageWithInfo(
-            context = context,
-            archiveUri = archiveUri,
-            entryName = firstPage,
-            pageIndex = 0
-        )?.file
-    }
-
-    suspend fun extractCoverToPersistentCache(
-        context: Context,
-        archiveUri: Uri
-    ): File? = withContext(Dispatchers.IO) {
-        val pages = listPages(context, archiveUri)
-        val firstPage = pages.firstOrNull() ?: return@withContext null
-        val archiveKey = archiveUri.toString()
-            .hashCode()
-            .toString()
-            .replace("-", "m")
-        val ext = firstPage.substringAfterLast('.', missingDelimiterValue = "webp")
-            .lowercase()
-        val dir = File(context.filesDir, "covers/$archiveKey")
-        if (!dir.exists()) {
-            dir.mkdirs()
-        }
-
-        val outFile = File(dir, "cover.$ext")
-        if (outFile.exists() && outFile.length() > 0L) {
-            return@withContext outFile
-        }
-
-        var found = false
-
-        context.contentResolver.openInputStream(archiveUri)?.use { input ->
-            ZipInputStream(BufferedInputStream(input)).use { zip ->
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-
-                    if (!entry.isDirectory && entry.name == firstPage) {
-                        found = true
-                        FileOutputStream(outFile).use { output ->
-                            zip.copyTo(output)
-                        }
-                        zip.closeEntry()
-                        break
-                    }
-
-                    zip.closeEntry()
-                }
-            }
-        }
-
-        if (found && outFile.exists() && outFile.length() > 0L) {
-            outFile
-        } else {
-            outFile.delete()
+        } catch (_: IOException) {
             null
         }
-    }
-
-    suspend fun extractPageWithInfo(
-        context: Context,
-        archiveUri: Uri,
-        entryName: String,
-        pageIndex: Int
-    ): ExtractedPage? = withContext(Dispatchers.IO) {
-        val archiveKey = archiveUri.toString()
-            .hashCode()
-            .toString()
-            .replace("-", "m")
-
-        val ext = entryName.substringAfterLast('.', missingDelimiterValue = "webp")
-            .lowercase()
-
-        val dir = File(context.cacheDir, "reader_pages/$archiveKey")
-        if (!dir.exists()) {
-            dir.mkdirs()
-        }
-
-        val outFile = File(dir, "page_$pageIndex.$ext")
-
-        if (outFile.exists() && outFile.length() > 0L) {
-            val resolution = readImageResolution(outFile)
-            return@withContext ExtractedPage(
-                file = outFile,
-                info = PageInfo(
-                    entryName = entryName,
-                    modifiedTimeMillis = outFile.lastModified().takeIf { it > 0L },
-                    sizeBytes = outFile.length(),
-                    width = resolution.first,
-                    height = resolution.second
-                )
-            )
-        }
-
-        var found = false
-        var modifiedTimeMillis: Long? = null
-        var sizeFromZip: Long = -1L
-
-        context.contentResolver.openInputStream(archiveUri)?.use { input ->
-            ZipInputStream(BufferedInputStream(input)).use { zip ->
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-
-                    if (!entry.isDirectory && entry.name == entryName) {
-                        found = true
-                        modifiedTimeMillis = entry.time.takeIf { it > 0L }
-                        sizeFromZip = entry.size
-
-                        if (!outFile.exists() || outFile.length() <= 0L) {
-                            FileOutputStream(outFile).use { output ->
-                                zip.copyTo(output)
-                            }
-                        }
-
-                        zip.closeEntry()
-                        break
-                    }
-
-                    zip.closeEntry()
+        if (input != null) {
+            try {
+                val channel = input.channel
+                if (channel.size() > 0L) {
+                    channel.position(0L)
+                    return ZipComicArchiveSession(context, openSeekableZip(channel), key, input::close)
                 }
+            } catch (_: IOException) {
+                // Fall back to the provider's sequential stream.
+            } catch (failure: Throwable) {
+                input.close()
+                throw failure
             }
+            input.close()
         }
-
-        if (!found || !outFile.exists() || outFile.length() <= 0L) {
-            return@withContext null
-        }
-
-        val resolution = readImageResolution(outFile)
-        val sizeBytes = if (sizeFromZip > 0L) sizeFromZip else outFile.length()
-
-        ExtractedPage(
-            file = outFile,
-            info = PageInfo(
-                entryName = entryName,
-                modifiedTimeMillis = modifiedTimeMillis,
-                sizeBytes = sizeBytes,
-                width = resolution.first,
-                height = resolution.second
-            )
-        )
-    }
-
-    private fun readImageResolution(file: File): Pair<Int, Int> {
-        return try {
-            val options = BitmapFactory.Options().apply {
-                inJustDecodeBounds = true
-            }
-
-            BitmapFactory.decodeFile(file.absolutePath, options)
-
-            val width = options.outWidth.takeIf { it > 0 } ?: 0
-            val height = options.outHeight.takeIf { it > 0 } ?: 0
-
-            width to height
-        } catch (_: Exception) {
-            0 to 0
-        }
+        return StreamingSession(context, uri, key)
     }
 
     fun isImageEntryName(name: String): Boolean {
-        val normalized = name.replace("\\", "/")
-        val lower = normalized.lowercase()
-        val fileName = lower.substringAfterLast('/')
-
-        if (lower.contains("__macosx/")) return false
-        if (fileName == ".ds_store") return false
-        if (fileName.startsWith(".")) return false
-
-        val ext = fileName.substringAfterLast('.', missingDelimiterValue = "")
-        return ext in imageExtensions
+        val path = name.replace('\\', '/').lowercase()
+        val fileName = path.substringAfterLast('/')
+        return !path.contains("__macosx/") && !fileName.startsWith('.') &&
+            fileName.substringAfterLast('.', "") in imageExtensions
     }
 
+    internal fun outputFile(context: Context, key: String, entry: String, index: Int?): File {
+        val ext = entry.substringAfterLast('.').lowercase()
+        require(ext in imageExtensions)
+        return if (index == null) File(context.filesDir, "covers/$key/cover.$ext")
+        else File(context.cacheDir, "reader_pages/$key/page_$index.$ext")
+    }
+
+    internal suspend fun writeEntry(input: InputStream, target: File, expectedSize: Long) {
+        val directory = requireNotNull(target.parentFile)
+        directory.mkdirs()
+        val temporary = File.createTempFile("image", ".part", directory)
+        try {
+            val job = currentCoroutineContext()
+            temporary.outputStream().use { output ->
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (true) {
+                    job.ensureActive()
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    output.write(buffer, 0, n)
+                }
+            }
+            if (temporary.length() == 0L || (expectedSize >= 0L && temporary.length() != expectedSize)) {
+                throw IOException("图片内容不完整，请重试")
+            }
+            temporary.replaceAtomically(target)
+        } finally {
+            temporary.delete()
+        }
+    }
+
+    internal fun describe(file: File, name: String, modified: Long): ExtractedPage {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        return ExtractedPage(file, PageInfo(
+            entryName = name,
+            modifiedTimeMillis = modified.takeIf { it > 0L },
+            sizeBytes = file.length(),
+            width = bounds.outWidth.coerceAtLeast(0),
+            height = bounds.outHeight.coerceAtLeast(0)
+        ))
+    }
+
+    private class StreamingSession(
+        private val context: Context,
+        private val uri: Uri,
+        private val key: String
+    ) : ComicArchiveSession {
+        private val mutex = Mutex()
+        private var names: List<String>? = null
+
+        private fun stream(): ZipInputStream {
+            val input = context.contentResolver.openInputStream(uri) ?: throw IOException("无法读取压缩包")
+            return ZipInputStream(BufferedInputStream(input))
+        }
+
+        override suspend fun listPages(): List<String> = withContext(Dispatchers.IO) {
+            mutex.withLock {
+                names ?: stream().use { zip ->
+                    val pages = mutableListOf<String>()
+                    while (true) {
+                        ensureActive()
+                        val entry = zip.nextEntry ?: break
+                        if (!entry.isDirectory && isImageEntryName(entry.name)) pages += entry.name
+                        zip.closeEntry()
+                    }
+                    pages.sortedWith(NaturalOrder::compare).also { names = it }
+                }
+            }
+        }
+
+        override suspend fun extractPersistentCover(): File? =
+            listPages().firstOrNull()?.let { extract(it, null)?.file }
+
+        override suspend fun extractPage(entryName: String, pageIndex: Int): ExtractedPage? =
+            extract(entryName, pageIndex)
+
+        private suspend fun extract(name: String, index: Int?): ExtractedPage? = withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val target = outputFile(context, key, name, index)
+                if (target.isFile && target.length() > 0L) return@withLock describe(target, name, 0L)
+                stream().use { zip ->
+                    while (true) {
+                        ensureActive()
+                        val entry = zip.nextEntry ?: break
+                        if (!entry.isDirectory && entry.name == name) {
+                            writeEntry(zip, target, entry.size)
+                            return@withLock describe(target, name, entry.time)
+                        }
+                        zip.closeEntry()
+                    }
+                    null
+                }
+            }
+        }
+
+        override fun close() = Unit
+    }
 }

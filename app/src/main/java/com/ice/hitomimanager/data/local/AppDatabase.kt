@@ -27,7 +27,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         LibrarySourceEntity::class,
         LibraryFolderEntity::class
     ],
-    version = 8,
+    version = AppDatabase.VERSION,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -97,26 +97,22 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        internal const val VERSION = 8
+        internal const val DATABASE_NAME = "hitomi_manager.db"
+
         fun get(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: Room.databaseBuilder(
-                    context.applicationContext,
-                    AppDatabase::class.java,
-                    "hitomi_manager.db"
-                )
-                    .addMigrations(
-                        MIGRATION_3_4,
-                        MIGRATION_4_5,
-                        MIGRATION_5_6,
-                        MIGRATION_6_7,
-                        MIGRATION_7_8
-                    )
-                    .build()
-                    .also {
-                        INSTANCE = it
-                    }
+                INSTANCE ?: openNamed(context, DATABASE_NAME).also { INSTANCE = it }
             }
         }
+
+        internal fun openNamed(context: Context, name: String): AppDatabase =
+            Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, name)
+                .addMigrations(
+                    MIGRATION_3_4, MIGRATION_4_5,
+                    MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8
+                )
+                .build()
 
         fun closeInstance() {
             synchronized(this) {

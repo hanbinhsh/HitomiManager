@@ -1,6 +1,10 @@
 package com.ice.hitomimanager.ui.screen
 
-import androidx.compose.foundation.background
+import androidx.compose.runtime.remember
+import androidx.compose.material3.CardDefaults
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,15 +13,12 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -31,25 +32,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
 import com.ice.hitomimanager.BookDetailUiState
 import com.ice.hitomimanager.data.local.entity.TagEntity
 import com.ice.hitomimanager.data.model.BookItem
-import java.io.File
 import androidx.compose.material3.TopAppBar
-import android.content.Intent
-import android.net.Uri
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -96,13 +87,14 @@ fun BookDetailScreen(
             return@Scaffold
         }
 
+        val swipeThreshold = with(LocalDensity.current) { 72.dp.toPx() }
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(paddingValues)
-                .pointerInput(book.uriString) {
+                .pointerInput(book, swipeThreshold) {
                     var totalDrag = 0f
-                    val threshold = 140f
+                    val threshold = swipeThreshold
 
                     detectHorizontalDragGestures(
                         onDragStart = {
@@ -133,65 +125,24 @@ fun BookDetailScreen(
                 }
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             HeaderCard(
                 book = book
             )
 
-            Column(
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    FilledTonalIconButton(
-                        onClick = {
-                            onRead(book)
-                        }
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.PlayArrow,
-                            contentDescription = "开始阅读"
-                        )
-                    }
-
-                    if (book.sourceGalleryId == null) {
-                        FilledTonalButton(
-                            onClick = {
-                                onMatch(book)
-                            }
-                        ) {
-                            Text("匹配元数据")
-                        }
-                    } else {
-                        FilledTonalIconButton(
-                            onClick = {
-                                onMatch(book)
-                            }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Refresh,
-                                contentDescription = "重新匹配"
-                            )
-                        }
-
-                        FilledTonalIconButton(
-                            onClick = {
-                                val url = "https://hitomi.la/galleries/${book.sourceGalleryId}.html"
-                                val intent = Intent(
-                                    Intent.ACTION_VIEW,
-                                    Uri.parse(url)
-                                )
-                                context.startActivity(intent)
-                            }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Public,
-                                contentDescription = "在浏览器中打开"
-                            )
-                        }
+                MediaAction("开始阅读", Icons.Filled.PlayArrow) { onRead(book) }
+                if (book.sourceGalleryId.isNullOrBlank()) {
+                    FilledTonalButton(onClick = { onMatch(book) }) { Text("匹配元数据") }
+                } else {
+                    MatchAction(matched = true) { onMatch(book) }
+                    MediaAction("在浏览器中打开", Icons.Filled.Public) {
+                        context.openMediaWebsite(book.sourceGalleryId)
                     }
                 }
             }
@@ -201,120 +152,72 @@ fun BookDetailScreen(
                 onTagClick = onTagClick
             )
 
-            MetadataGroupSection(
-                title = "作者",
-                tags = state.tags.filter { it.namespace == "artist" },
-                showTagNamespacePrefix = showTagNamespacePrefix,
-                distinguishGenderTags = distinguishGenderTags,
-                onTagClick = onTagClick
-            )
-
-            MetadataGroupSection(
-                title = "社团",
-                tags = state.tags.filter { it.namespace == "group" },
-                showTagNamespacePrefix = showTagNamespacePrefix,
-                distinguishGenderTags = distinguishGenderTags,
-                onTagClick = onTagClick
-            )
-
-            MetadataGroupSection(
-                title = "系列",
-                tags = state.tags.filter { it.namespace == "series" },
-                showTagNamespacePrefix = showTagNamespacePrefix,
-                distinguishGenderTags = distinguishGenderTags,
-                onTagClick = onTagClick
-            )
-
-            MetadataGroupSection(
-                title = "角色",
-                tags = state.tags.filter { it.namespace == "character" },
-                showTagNamespacePrefix = showTagNamespacePrefix,
-                distinguishGenderTags = distinguishGenderTags,
-                onTagClick = onTagClick
-            )
-
-            TagSection(
-                title = "标签",
-                tags = state.tags.filter {
-                    it.namespace != "artist" &&
-                            it.namespace != "group" &&
-                            it.namespace != "series" &&
-                            it.namespace != "character" &&
-                            it.namespace != "language" &&
-                            it.namespace != "type"
-                },
-                showTagNamespacePrefix = showTagNamespacePrefix,
-                distinguishGenderTags = distinguishGenderTags,
-                onTagClick = onTagClick
-            )
+            val groups = remember(state.tags) { state.tags.groupBy { it.namespace } }
+            for ((key, title) in tagGroupLabels) {
+                val entries = groups[key].orEmpty()
+                if (entries.isNotEmpty()) {
+                    TagSection(title, entries, showTagNamespacePrefix, distinguishGenderTags, onTagClick)
+                }
+            }
+            val otherTags = remember(state.tags) {
+                state.tags.filterNot { it.namespace in tagGroupLabels || it.namespace == "language" || it.namespace == "type" }
+            }
+            if (otherTags.isNotEmpty()) {
+                TagSection("标签", otherTags, showTagNamespacePrefix, distinguishGenderTags, onTagClick)
+            }
         }
     }
 }
+
+private val tagGroupLabels = linkedMapOf(
+    "artist" to "作者", "group" to "社团", "series" to "系列", "character" to "角色"
+)
 
 @Composable
 private fun HeaderCard(
     book: BookItem
 ) {
     ElevatedCard(
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)
     ) {
         Row(
             modifier = Modifier.padding(16.dp),
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            val coverPath = book.coverFilePath
-
-            if (coverPath != null) {
-                AsyncImage(
-                    model = File(coverPath),
-                    contentDescription = book.displayName,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .width(110.dp)
-                        .height(155.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .width(110.dp)
-                        .height(155.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("无封面")
-                }
-            }
+            MediaCover(
+                book.coverFilePath, book.displayName,
+                Modifier.fillMaxWidth(0.32f).aspectRatio(0.7f)
+            )
 
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val title = book.title?.takeIf { it.isNotBlank() } ?: book.displayName
                 Text(
-                    text = book.title ?: book.displayName,
-                    style = MaterialTheme.typography.titleLarge,
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
                     maxLines = 4,
                     overflow = TextOverflow.Ellipsis
                 )
-
-                if (book.japaneseTitle != null) {
+                book.japaneseTitle?.takeIf { it.isNotBlank() && it != title }?.let {
                     Text(
-                        text = book.japaneseTitle,
+                        text = it,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-
                 Text(
-                    text = book.displayName,
+                    text = listOfNotNull(
+                        book.displayName.substringAfterLast('.', "").uppercase().ifBlank { null },
+                        book.fileSize.takeIf { it > 0L }?.let(::formatBytes),
+                        book.localPageCount?.let { "$it 页" }
+                    ).joinToString(" · "),
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
@@ -327,7 +230,8 @@ private fun InfoSection(
     onTagClick: (TagEntity) -> Unit
 ) {
     ElevatedCard(
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -335,24 +239,23 @@ private fun InfoSection(
         ) {
             Text(
                 text = "基础信息",
-                style = MaterialTheme.typography.titleMedium
+                style = MaterialTheme.typography.titleSmall
             )
 
-            InfoLine("匹配状态", book.matchStatus)
-            InfoLine("Gallery ID", book.sourceGalleryId ?: "未匹配")
-            InfoFacetLine(
-                label = "语言",
-                namespace = "language",
-                value = book.language,
-                onTagClick = onTagClick
-            )
-            InfoFacetLine(
-                label = "类型",
-                namespace = "type",
-                value = book.type,
-                onTagClick = onTagClick
-            )
-            InfoLine("页数", book.pageCount?.toString() ?: "未知")
+            InfoLine("匹配状态", when (book.matchStatus) {
+                "manual_matched" -> "手动匹配"
+                "auto_matched" -> "自动匹配"
+                else -> if (book.sourceGalleryId.isNullOrBlank()) "未匹配" else "已匹配"
+            })
+            val path = book.relativePath?.takeIf { it.isNotBlank() } ?: book.displayName
+            InfoLine("文件", path)
+            InfoLine("本地页数", book.localPageCount?.toString() ?: "尚未读取")
+            if (!book.sourceGalleryId.isNullOrBlank()) {
+                InfoLine("远程页数", book.pageCount?.toString() ?: "未知")
+                InfoLine("Gallery ID", book.sourceGalleryId)
+                InfoFacetLine("语言", "language", book.language, onTagClick)
+                InfoFacetLine("类型", "type", book.type, onTagClick)
+            }
         }
     }
 }
@@ -368,13 +271,10 @@ private fun InfoLine(
         Text(
             text = "$label：",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.width(90.dp)
+            modifier = Modifier.width(84.dp)
         )
 
-        Text(
-            text = value,
-            modifier = Modifier.weight(1f)
-        )
+        SelectionContainer(Modifier.weight(1f)) { Text(value) }
     }
 }
 
@@ -392,7 +292,7 @@ private fun InfoFacetLine(
         Text(
             text = "$label：",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.width(90.dp)
+            modifier = Modifier.width(84.dp)
         )
 
         if (value.isNullOrBlank()) {
@@ -401,29 +301,12 @@ private fun InfoFacetLine(
                 modifier = Modifier.weight(1f)
             )
         } else {
-            CompositionLocalProvider(
-                LocalMinimumInteractiveComponentSize provides 0.dp
-            ) {
-                AssistChip(
-                    onClick = {
-                        onTagClick(
-                            TagEntity(
-                                key = "${namespace.lowercase()}:${value.lowercase()}",
-                                namespace = namespace,
-                                name = value
-                            )
-                        )
-                    },
-                    label = {
-                        Text(
-                            text = value,
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    },
-                    modifier = Modifier.height(CompactTagChipHeight)
-                )
+            FilterOption(value, selected = false) {
+                onTagClick(TagEntity(
+                    key = "${namespace.lowercase()}:${value.lowercase()}",
+                    namespace = namespace,
+                    name = value
+                ))
             }
         }
     }
@@ -439,54 +322,8 @@ private fun TagSection(
     onTagClick: (TagEntity) -> Unit
 ) {
     ElevatedCard(
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(CompactTagCardPadding),
-            verticalArrangement = Arrangement.spacedBy(CompactTagSectionGap)
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall
-            )
-
-            if (tags.isEmpty()) {
-                Text(
-                    text = "暂无标签。匹配元数据后会显示。",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(CompactTagHorizontalGap),
-                    verticalArrangement = Arrangement.spacedBy(CompactTagVerticalGap)
-                ) {
-                    tags.forEach { tag ->
-                        CompactAssistTagChip(
-                            tag = tag,
-                            showTagNamespacePrefix = showTagNamespacePrefix,
-                            distinguishGenderTags = distinguishGenderTags,
-                            onTagClick = onTagClick
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun MetadataGroupSection(
-    title: String,
-    tags: List<TagEntity>,
-    showTagNamespacePrefix: Boolean,
-    distinguishGenderTags: Boolean,
-    onTagClick: (TagEntity) -> Unit
-) {
-    if (tags.isEmpty()) return
-
-    ElevatedCard(
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)
     ) {
         Column(
             modifier = Modifier.padding(CompactTagCardPadding),
@@ -521,31 +358,16 @@ private fun CompactAssistTagChip(
     distinguishGenderTags: Boolean,
     onTagClick: (TagEntity) -> Unit
 ) {
-    CompositionLocalProvider(
-        LocalMinimumInteractiveComponentSize provides 0.dp
-    ) {
-        AssistChip(
-            onClick = {
-                onTagClick(tag)
-            },
-            label = {
-                Text(
-                    text = formatTagLabel(
-                        tag = tag,
-                        showNamespace = showTagNamespacePrefix,
-                        distinguishGenderTags = distinguishGenderTags
-                    ),
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            },
-            modifier = Modifier.height(CompactTagChipHeight)
-        )
-    }
+    FilterOption(
+        text = formatTagLabel(
+            tag = tag,
+            showNamespace = showTagNamespacePrefix,
+            distinguishGenderTags = distinguishGenderTags
+        ),
+        selected = false
+    ) { onTagClick(tag) }
 }
 
-private val CompactTagChipHeight = 28.dp
 private val CompactTagHorizontalGap = 6.dp
 private val CompactTagVerticalGap = 3.dp
 private val CompactTagSectionGap = 8.dp

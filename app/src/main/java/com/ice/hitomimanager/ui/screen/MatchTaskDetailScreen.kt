@@ -1,57 +1,28 @@
 package com.ice.hitomimanager.ui.screen
 
-import android.content.Intent
-import android.net.Uri
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Public
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ElevatedCard
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
 import com.ice.hitomimanager.MatchTaskDetailUiState
 import com.ice.hitomimanager.data.local.entity.MatchCandidateEntity
 import com.ice.hitomimanager.data.local.entity.MatchTaskEntity
 import com.ice.hitomimanager.data.model.MatchTaskStatus
-import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -59,331 +30,135 @@ fun MatchTaskDetailScreen(
     state: MatchTaskDetailUiState,
     onBack: () -> Unit,
     onBindCandidate: (MatchCandidateEntity) -> Unit,
-    onOpenMatchPage: () -> Unit,
-    onReadTask: () -> Unit,
-    onMarkSkipped: () -> Unit,
-    onSwipeToPrevious: () -> Unit = {},
-    onSwipeToNext: () -> Unit = {}
+    onOpenMatchPage: (MatchTaskEntity) -> Unit,
+    onPreviewTask: (MatchTaskEntity) -> Unit,
+    onToggleTaskSkip: (MatchTaskEntity) -> Unit,
+    onAdjacent: (Boolean) -> Unit
 ) {
+    val saving = state.isBinding || state.isRefreshing
     Scaffold(
         topBar = {
             TopAppBar(
                 navigationIcon = {
-                    IconButton(
-                        onClick = onBack
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "返回"
-                        )
-                    }
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") }
                 },
-                title = {
-                    Text("匹配任务")
+                title = { Text(if (saving) "正在处理" else "匹配任务") },
+                actions = {
+                    if (saving) CircularProgressIndicator(Modifier.padding(end = 16.dp).size(22.dp), strokeWidth = 2.dp)
                 }
             )
         }
-    ) { paddingValues ->
+    ) { padding ->
         val task = state.task
-
         if (task == null) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(paddingValues),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                 Text("任务不存在")
             }
             return@Scaffold
         }
-
-        val currentOnSwipeToPrevious by rememberUpdatedState(onSwipeToPrevious)
-        val currentOnSwipeToNext by rememberUpdatedState(onSwipeToNext)
-        val swipeThresholdPx = with(LocalDensity.current) { 80.dp.toPx() }
-
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(paddingValues)
-                .pointerInput(task.id) {
-                    var totalDrag = 0f
+        val busy = saving || task.status == MatchTaskStatus.Pending || task.status == MatchTaskStatus.Running
+        val adjacent by rememberUpdatedState(onAdjacent)
+        key(task.id) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().padding(padding).pointerInput(task.id, saving) {
+                    if (saving) return@pointerInput
+                    val threshold = 80.dp.toPx()
+                    var distance = 0f
                     detectHorizontalDragGestures(
-                        onDragStart = { totalDrag = 0f },
-                        onHorizontalDrag = { _, dragAmount ->
-                            totalDrag += dragAmount
-                        },
+                        onDragStart = { distance = 0f },
+                        onHorizontalDrag = { _, delta -> distance += delta },
                         onDragEnd = {
-                            if (totalDrag <= -swipeThresholdPx) {
-                                // 向左滑动 -> 下一条
-                                currentOnSwipeToNext()
-                            } else if (totalDrag >= swipeThresholdPx) {
-                                // 向右滑动 -> 上一条
-                                currentOnSwipeToPrevious()
-                            }
+                            if (kotlin.math.abs(distance) >= threshold) adjacent(distance < 0)
                         }
                     )
                 },
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            item {
-                TaskHeaderCard(
-                    task = task,
-                    isBinding = state.isBinding,
-                    isRefreshing = state.isRefreshing,
-                    onOpenMatchPage = onOpenMatchPage,
-                    onReadTask = onReadTask,
-                    onMarkSkipped = onMarkSkipped
-                )
-            }
-
-            if (state.error != null) {
+                contentPadding = PaddingValues(bottom = 20.dp)
+            ) {
                 item {
-                    Text(
-                        text = state.error,
-                        color = MaterialTheme.colorScheme.error
+                    TaskHeader(task, busy,
+                        onOpenMatchPage = { onOpenMatchPage(task) },
+                        onPreview = { onPreviewTask(task) },
+                        onSkip = {
+                            onToggleTaskSkip(task)
+                            if (task.status == MatchTaskStatus.Skipped) onBack()
+                        }
                     )
+                    state.error?.let {
+                        SelectionContainer {
+                            Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    Text("候选 (${state.candidates.size})", Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        style = MaterialTheme.typography.titleSmall)
                 }
-            }
-
-            if (state.isBinding || state.isRefreshing) {
-                item {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CircularProgressIndicator()
-                        Text(if (state.isBinding) "正在绑定..." else "正在重新搜索...")
+                if (state.candidates.isEmpty()) {
+                    item {
+                        Text("暂无候选", Modifier.padding(horizontal = 16.dp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-            }
-
-            item {
-                Text(
-                    text = "候选列表",
-                    style = MaterialTheme.typography.titleMedium
-                )
-            }
-
-            if (state.candidates.isEmpty()) {
-                item {
-                    Text(
-                        text = "暂无候选。可以点击“打开匹配页”修改搜索词后重新搜索。",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            } else {
-                items(state.candidates) { candidate ->
-                    CandidateCard(
-                        candidate = candidate,
+                items(state.candidates, key = { it.id }) { candidate ->
+                    MatchCandidateRow(
+                        id = candidate.galleryId,
+                        title = candidate.title,
+                        japaneseTitle = candidate.japaneseTitle,
+                        language = candidate.language,
+                        type = candidate.type,
+                        date = candidate.date,
                         localPageCount = task.localPageCount,
-                        enabled = !state.isBinding && !state.isRefreshing,
-                        onBind = {
-                            onBindCandidate(candidate)
-                        }
+                        pageCount = candidate.pageCount,
+                        selected = candidate.selected,
+                        enabled = !busy,
+                        onBind = { onBindCandidate(candidate) }
                     )
                 }
             }
         }
     }
 }
+
 @Composable
-private fun TaskHeaderCard(
+private fun TaskHeader(
     task: MatchTaskEntity,
-    isBinding: Boolean,
-    isRefreshing: Boolean,
+    busy: Boolean,
     onOpenMatchPage: () -> Unit,
-    onReadTask: () -> Unit,
-    onMarkSkipped: () -> Unit
+    onPreview: () -> Unit,
+    onSkip: () -> Unit
 ) {
-    ElevatedCard {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                val coverPath = task.coverFilePath
-
-                if (coverPath != null) {
-                    AsyncImage(
-                        model = File(coverPath),
-                        contentDescription = task.displayName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .width(72.dp)
-                            .height(102.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                    )
-                }
-
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = task.displayName,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis
-                    )
-
-                    Text("状态：${matchTaskStatusLabel(task.status)}")
-                    Text("搜索词：${task.query}")
-                    Text("本地页数：${task.localPageCount?.let { "${it}p" } ?: "未知"}")
-                    Text("候选数：${task.candidateCount}")
-
-                    if (task.matchedGalleryId != null) {
-                        Text("已匹配 ID：${task.matchedGalleryId}")
-                    }
-
-                    if (task.errorMessage != null) {
-                        Text(
-                            text = task.errorMessage,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
+    val skipped = task.status == MatchTaskStatus.Skipped
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+        shape = MaterialTheme.shapes.small, color = colors.surfaceContainer
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            MatchPreview(
+                task.coverFilePath, task.displayName,
+                "本地页数 · ${task.localPageCount ?: "未知"}",
+                listOfNotNull(matchTaskStatusLabel(task.status), task.matchedGalleryId?.let { "ID: $it" })
+                    .joinToString(" · ")
+            )
+            if (task.query.isNotBlank()) {
+                SelectionContainer { Text("搜索词：${task.query}", style = MaterialTheme.typography.bodySmall) }
+            }
+            task.errorMessage?.takeIf { it.isNotBlank() }?.let { message ->
+                SelectionContainer {
+                    Text(message, style = MaterialTheme.typography.bodySmall,
+                        color = if (task.status == MatchTaskStatus.Failed) colors.error else colors.onSurfaceVariant)
                 }
             }
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilledTonalIconButton(
-                    onClick = onReadTask,
-                    enabled = !isBinding && !isRefreshing
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.PlayArrow,
-                        contentDescription = "打开阅读器"
-                    )
-                }
-
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                MediaAction("打开阅读器", Icons.Default.PlayArrow, onClick = onPreview)
                 FilledTonalButton(
-                    onClick = onOpenMatchPage,
-                    enabled = !isBinding && !isRefreshing
-                ) {
-                    Text("打开匹配页")
-                }
-
-                OutlinedButton(
-                    onClick = onMarkSkipped,
-                    enabled = !isBinding && !isRefreshing &&
-                            task.status != MatchTaskStatus.Skipped
-                ) {
-                    Text("标记跳过")
+                    onClick = onOpenMatchPage, enabled = !busy,
+                    modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 6.dp)
+                ) { Text("匹配元数据", maxLines = 1) }
+                if (skipped) MediaAction("取消跳过", Icons.Default.Close, !busy, onSkip)
+                else if (task.status == MatchTaskStatus.Failed || task.status == MatchTaskStatus.NeedReview) {
+                    MediaAction("跳过", Icons.Default.FastForward, !busy, onSkip)
                 }
             }
         }
     }
-}
-
-@Composable
-private fun CandidateCard(
-    candidate: MatchCandidateEntity,
-    localPageCount: Int?,
-    enabled: Boolean,
-    onBind: () -> Unit
-) {
-    val context = LocalContext.current
-
-    val pageMatched = localPageCount != null &&
-            localPageCount > 0 &&
-            candidate.pageCount == localPageCount
-
-    ListItem(
-        headlineContent = {
-            Text(
-                text = candidate.title,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-        },
-        supportingContent = {
-            Column {
-                val info = listOfNotNull(
-                    candidate.language,
-                    candidate.type,
-                    if (candidate.pageCount > 0) "${candidate.pageCount}p" else null,
-                    candidate.date,
-                    "ID:${candidate.galleryId}"
-                ).joinToString(" · ")
-
-                Text(
-                    text = info,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-
-                if (!candidate.japaneseTitle.isNullOrBlank()) {
-                    Text(
-                        text = candidate.japaneseTitle,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                if (pageMatched) {
-                    Text(
-                        text = "页数一致",
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-
-                if (candidate.selected) {
-                    Text(
-                        text = "已选择",
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
-        },
-        trailingContent = {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = {
-                        val url = "https://hitomi.la/galleries/${candidate.galleryId}.html"
-                        val intent = Intent(
-                            Intent.ACTION_VIEW,
-                            Uri.parse(url)
-                        )
-                        context.startActivity(intent)
-                    }
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Public,
-                        contentDescription = "在浏览器中打开"
-                    )
-                }
-
-                IconButton(
-                    onClick = onBind,
-                    enabled = enabled
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Check,
-                        contentDescription = if (candidate.selected) {
-                            "已绑定"
-                        } else {
-                            "绑定"
-                        },
-                        tint = if (candidate.selected) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        }
-                    )
-                }
-            }
-        }
-    )
 }
